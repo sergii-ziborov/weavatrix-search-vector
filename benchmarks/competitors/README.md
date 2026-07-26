@@ -32,7 +32,11 @@ Environment variables:
   `WV_COMP_WORKERS`);
 - `WV_COMP_CONNECTIVITY` (default `12`);
 - `WV_COMP_EXPANSION_BUILD` (default `48`);
-- `WV_COMP_EXPANSION_QUERY` (default `56`).
+- `WV_COMP_EXPANSION_QUERY` (default `24`);
+- `WV_COMP_REPLICAS` (default `1`).
+
+Set `WV_COMP_DIAGNOSTICS=1` to print individual recall misses from the first
+measured run.
 
 `hnsw_rs` does not expose an equivalent retained-memory counter, so its memory
 cell is reported as unavailable instead of mixing estimates with process RSS.

@@ -13,6 +13,7 @@ pub struct VectorIndex {
     config: IndexConfig,
     vectors: Arc<VectorStore>,
     graphs: Vec<Graph>,
+    routing: RoutingIndex,
 }
 
 impl VectorIndex {
@@ -30,10 +31,12 @@ impl VectorIndex {
         config.validate()?;
         let vectors = Arc::new(VectorStore::build(config.dimensions, vectors)?);
         let graphs = build_graphs(&vectors, &config)?;
+        let routing = RoutingIndex::build(&vectors)?;
         Ok(Self {
             config,
             vectors,
             graphs,
+            routing,
         })
     }
 
@@ -64,6 +67,7 @@ impl VectorIndex {
         self.vectors
             .estimated_bytes()
             .saturating_add(self.graphs.iter().map(Graph::estimated_bytes).sum())
+            .saturating_add(self.routing.estimated_bytes())
     }
 
     /// Returns approximate top-K hits ordered by exact cosine distance and key.
@@ -102,29 +106,27 @@ impl VectorIndex {
             return Ok(Vec::new());
         }
         let workers = self.config.query_threads.min(queries.len()).max(1);
-        let next = AtomicUsize::new(0);
+        let chunk_size = queries.len().div_ceil(workers);
         let mut output = Vec::new();
         output
             .try_reserve_exact(queries.len())
             .map_err(|_| SearchError::AllocationFailed)?;
         output.extend(std::iter::repeat_with(|| None).take(queries.len()));
         let panicked = std::thread::scope(|scope| {
-            let handles = (0..workers)
-                .map(|_| {
-                    let next = &next;
+            let handles = queries
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(chunk_index, chunk)| {
+                    let start = chunk_index * chunk_size;
                     scope.spawn(move || {
                         let mut scratch = SearchScratch::new(self.len());
-                        let mut local = Vec::new();
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(query) = queries.get(index) else {
-                                break;
-                            };
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (offset, query) in chunk.iter().enumerate() {
                             let result = match &mut scratch {
                                 Ok(scratch) => self.search_with_scratch(query, count, scratch),
                                 Err(error) => Err(error.clone()),
                             };
-                            local.push((index, result));
+                            local.push((start + offset, result));
                         }
                         local
                     })
@@ -179,16 +181,32 @@ impl VectorIndex {
                 &mut merged,
             );
         }
+        let mut routing_nodes = std::mem::take(&mut scratch.routing_nodes);
+        routing_nodes.clear();
+        self.routing
+            .append_candidates(&self.vectors.routing_probes(query), &mut routing_nodes);
+        merged
+            .try_reserve(routing_nodes.len())
+            .map_err(|_| SearchError::AllocationFailed)?;
+        merged.extend(routing_nodes.iter().copied().map(from_node).map(|index| {
+            Candidate::new(
+                self.vectors.distance_query(index, query, inverse_norm),
+                index,
+            )
+        }));
+        routing_nodes.clear();
+        scratch.routing_nodes = routing_nodes;
         merged.sort_unstable();
         let mut hits = Vec::new();
         hits.try_reserve_exact(limit)
             .map_err(|_| SearchError::AllocationFailed)?;
         for candidate in merged.iter().copied() {
-            if hits.iter().any(|hit: &SearchHit| hit.key == candidate.key) {
+            let key = self.vectors.key(candidate.index());
+            if hits.iter().any(|hit: &SearchHit| hit.key == key) {
                 continue;
             }
             hits.push(SearchHit {
-                key: candidate.key,
+                key,
                 distance: candidate.distance,
             });
             if hits.len() == limit {
@@ -198,6 +216,46 @@ impl VectorIndex {
         merged.clear();
         scratch.merged = merged;
         Ok(hits)
+    }
+}
+
+#[derive(Debug)]
+struct RoutingIndex {
+    entries: Vec<(u16, u32)>,
+}
+
+impl RoutingIndex {
+    fn build(vectors: &VectorStore) -> Result<Self, SearchError> {
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(vectors.len())
+            .map_err(|_| SearchError::AllocationFailed)?;
+        entries.extend((0..vectors.len()).map(|index| {
+            (
+                vectors.stored_routing_code(index),
+                u32::try_from(index).expect("vector count is bounded by u32::MAX"),
+            )
+        }));
+        entries.sort_unstable();
+        Ok(Self { entries })
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u16, u32)>())
+    }
+
+    fn append_candidates(&self, codes: &[u16], output: &mut Vec<u32>) {
+        for code in codes {
+            self.append_bucket(*code, output);
+        }
+    }
+
+    fn append_bucket(&self, code: u16, output: &mut Vec<u32>) {
+        let start = self.entries.partition_point(|entry| entry.0 < code);
+        let end = self.entries.partition_point(|entry| entry.0 <= code);
+        output.extend(self.entries[start..end].iter().map(|entry| entry.1));
     }
 }
 
@@ -324,14 +382,14 @@ impl Graph {
                 |candidate| vectors.distance_indices(index, candidate),
             );
             if let Some(best) = candidates.first() {
-                entry = best.index;
+                entry = best.index();
             }
             let degree = max_degree(config, current_level)?;
             let selected = select_neighbors(vectors, index, candidates, degree);
             self.nodes[index].layers[current_level]
-                .extend(selected.iter().map(|candidate| to_node(candidate.index)));
+                .extend(selected.iter().map(|candidate| to_node(candidate.index())));
             for candidate in selected {
-                self.add_backlink(candidate.index, index, current_level);
+                self.add_backlink(candidate.index(), index, current_level);
             }
         }
         if level > self.max_level {
@@ -436,14 +494,14 @@ impl Graph {
                 |candidate| vectors.distance_indices(index, candidate),
             );
             if let Some(best) = candidates.first() {
-                entry = best.index;
+                entry = best.index();
             }
             let degree = max_degree(config, current_level)?;
             links.push((
                 current_level,
                 select_neighbors(vectors, index, candidates, degree)
                     .into_iter()
-                    .map(|candidate| candidate.index)
+                    .map(Candidate::index)
                     .collect(),
             ));
         }
@@ -485,12 +543,9 @@ impl Graph {
         entry: usize,
         level: usize,
     ) -> usize {
-        self.greedy(
-            entry,
-            level,
-            |candidate| vectors.distance_indices(target, candidate),
-            vectors,
-        )
+        self.greedy(entry, level, |candidate| {
+            vectors.distance_indices(target, candidate)
+        })
     }
 
     fn greedy_query(
@@ -501,38 +556,21 @@ impl Graph {
         entry: usize,
         level: usize,
     ) -> usize {
-        self.greedy(
-            entry,
-            level,
-            |candidate| vectors.distance_query(candidate, query, inverse_norm),
-            vectors,
-        )
+        self.greedy(entry, level, |candidate| {
+            vectors.distance_query(candidate, query, inverse_norm)
+        })
     }
 
-    fn greedy<F>(
-        &self,
-        mut best: usize,
-        level: usize,
-        mut distance: F,
-        vectors: &VectorStore,
-    ) -> usize
+    fn greedy<F>(&self, mut best: usize, level: usize, mut distance: F) -> usize
     where
         F: FnMut(usize) -> f32,
     {
-        let mut best_candidate = Candidate {
-            distance: distance(best),
-            key: vectors.key(best),
-            index: best,
-        };
+        let mut best_candidate = Candidate::new(distance(best), best);
         loop {
             let mut improved = false;
             for neighbor in &self.nodes[best].layers[level] {
                 let neighbor = from_node(*neighbor);
-                let candidate = Candidate {
-                    distance: distance(neighbor),
-                    key: vectors.key(neighbor),
-                    index: neighbor,
-                };
+                let candidate = Candidate::new(distance(neighbor), neighbor);
                 if candidate < best_candidate {
                     best = neighbor;
                     best_candidate = candidate;
@@ -560,7 +598,7 @@ impl Graph {
         for level in (1..=self.max_level).rev() {
             entry = self.greedy_query(vectors, query, inverse_norm, entry, level);
         }
-        self.explore_layer(vectors, entry, expansion, 0, scratch, |candidate| {
+        self.explore_layer(entry, expansion, 0, scratch, |candidate| {
             vectors.distance_query(candidate, query, inverse_norm)
         });
         output.extend(scratch.results.iter().copied());
@@ -568,7 +606,7 @@ impl Graph {
 
     fn search_layer<F>(
         &self,
-        vectors: &VectorStore,
+        _vectors: &VectorStore,
         entry: usize,
         expansion: usize,
         level: usize,
@@ -578,7 +616,7 @@ impl Graph {
     where
         F: FnMut(usize) -> f32,
     {
-        self.explore_layer(vectors, entry, expansion, level, scratch, &mut distance);
+        self.explore_layer(entry, expansion, level, scratch, &mut distance);
         let mut results = scratch.results.clone().into_vec();
         results.sort_unstable();
         results
@@ -586,7 +624,6 @@ impl Graph {
 
     fn explore_layer<F>(
         &self,
-        vectors: &VectorStore,
         entry: usize,
         expansion: usize,
         level: usize,
@@ -596,11 +633,7 @@ impl Graph {
         F: FnMut(usize) -> f32,
     {
         scratch.begin();
-        let first = Candidate {
-            distance: distance(entry),
-            key: vectors.key(entry),
-            index: entry,
-        };
+        let first = Candidate::new(distance(entry), entry);
         scratch.mark(entry);
         scratch.candidates.push(Reverse(first));
         scratch.results.push(first);
@@ -611,16 +644,12 @@ impl Graph {
             {
                 break;
             }
-            for neighbor in &self.nodes[current.index].layers[level] {
+            for neighbor in &self.nodes[current.index()].layers[level] {
                 let neighbor = from_node(*neighbor);
                 if !scratch.mark(neighbor) {
                     continue;
                 }
-                let candidate = Candidate {
-                    distance: distance(neighbor),
-                    key: vectors.key(neighbor),
-                    index: neighbor,
-                };
+                let candidate = Candidate::new(distance(neighbor), neighbor);
                 if scratch.results.len() < expansion
                     || scratch
                         .results
@@ -645,16 +674,30 @@ struct InsertionPlan {
 }
 
 fn select_neighbors(
-    _vectors: &VectorStore,
+    vectors: &VectorStore,
     target: usize,
     mut candidates: Vec<Candidate>,
     limit: usize,
 ) -> Vec<Candidate> {
     candidates.sort_unstable();
-    candidates.dedup_by_key(|candidate| candidate.index);
-    candidates.retain(|candidate| candidate.index != target);
-    candidates.truncate(limit);
-    candidates
+    candidates.dedup_by_key(|candidate| candidate.index());
+    candidates.retain(|candidate| candidate.index() != target);
+    let mut selected = Vec::with_capacity(limit);
+    let mut deferred = Vec::new();
+    for candidate in candidates {
+        let diverse = selected.iter().all(|neighbor: &Candidate| {
+            vectors.distance_indices(candidate.index(), neighbor.index()) >= candidate.distance
+        });
+        if diverse && selected.len() < limit {
+            selected.push(candidate);
+        } else {
+            deferred.push(candidate);
+        }
+    }
+    if selected.len() < limit {
+        selected.extend(deferred.into_iter().take(limit - selected.len()));
+    }
+    selected
 }
 
 fn max_degree(config: &IndexConfig, level: usize) -> Result<usize, SearchError> {
@@ -735,6 +778,7 @@ struct SearchScratch {
     generation: u32,
     candidates: BinaryHeap<Reverse<Candidate>>,
     results: BinaryHeap<Candidate>,
+    routing_nodes: Vec<u32>,
     merged: Vec<Candidate>,
 }
 
@@ -750,6 +794,7 @@ impl SearchScratch {
             generation: 0,
             candidates: BinaryHeap::new(),
             results: BinaryHeap::new(),
+            routing_nodes: Vec::new(),
             merged: Vec::new(),
         })
     }

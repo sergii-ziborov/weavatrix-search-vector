@@ -1,11 +1,14 @@
 # Weavatrix Search Vector
 
 `weavatrix-search-vector` is a first-party, in-memory vector-candidate engine
-for Weavatrix and other Rust applications. It provides deterministic HNSW and
-an exact brute-force oracle over dense `f32` cosine vectors.
+for Weavatrix and other Rust applications. It provides deterministic hybrid
+HNSW plus multi-probe `SimHash` search and an exact brute-force oracle over dense
+`f32` cosine vectors.
 
-The crate is safe Rust, requires Rust 1.88, and has no runtime dependencies,
-native libraries, helper processes, or external vector engines.
+The public API is safe Rust, requires Rust 1.88, and has no runtime
+dependencies, native libraries, helper processes, or external vector engines.
+One private audited `std::arch` module dispatches to AVX2, SSE2, or NEON after
+runtime feature detection and otherwise uses a scalar fallback.
 
 ## Boundary
 
@@ -13,6 +16,7 @@ Vector Search owns:
 
 - vector and query validation;
 - deterministic HNSW construction;
+- uncertainty-driven `SimHash` candidate recovery;
 - approximate and exact top-K candidate search;
 - stable equal-distance ordering by caller-provided `u64` key;
 - bounded batch workers;
@@ -54,8 +58,10 @@ Each HNSW replica uses:
 - deterministic parallel bulk-construction waves;
 - greedy upper-layer descent;
 - bounded best-first layer search;
-- closest-candidate outgoing links and retained reverse links;
+- diversified outgoing links and retained reverse links;
 - doubled layer-zero outgoing degree;
+- a compact 14-bit `SimHash` table with five uncertainty-driven probes;
+- runtime-dispatched first-party cosine kernels;
 - exact cosine distances for every returned hit.
 
 Independent replicas and the construction work inside each replica share the
@@ -80,11 +86,11 @@ gates:
 
 | Evidence | Result |
 | --- | ---: |
-| Median build, 3 runs | 336.754 ms |
-| Median all-query search, 3 runs | 229.767 ms |
-| Median build + search, 3 runs | 566.528 ms |
-| Full-oracle recall@8, all 10,000 queries | 99.9713% |
-| Estimated retained index allocation | 17.958 MiB |
+| Median build, 3 runs | 197.007 ms |
+| Median all-query search, 3 runs | 81.500 ms |
+| Median build + search, 3 runs | 278.508 ms |
+| Full-oracle recall@8, all 10,000 queries | 99.9888% |
+| Estimated retained index allocation | 18.037 MiB |
 
 Machine: Intel Core Ultra 7 255U, 12 cores / 14 logical processors, Windows 11
 Enterprise 10.0.26200, `rustc 1.97.1` GNU. The corpus is deterministic,
@@ -110,15 +116,20 @@ vectors, query sets, thread budgets, recall, and process-memory measurement.
 
 ## Competitors
 
-The disclosed comparison against `hnsw_rs 0.3.4` and `usearch 2.26.0` found:
+The five-run quality-gated comparison against `hnsw_rs 0.3.4` and
+`usearch 2.26.0` found:
 
-- portable Weavatrix: 602 ms total at 99.9713% full recall;
-- `hnsw_rs`: 1,586 ms at 99.9675% full recall;
-- `usearch`: 1,825 ms at 99.9675% full recall with a recall-stable build.
+| Engine | Build | All-query search | Total | Full recall@8 |
+| --- | ---: | ---: | ---: | ---: |
+| Weavatrix | **232 ms** | **91 ms** | **321 ms** | 99.9888% |
+| `hnsw_rs` | 892 ms | 927 ms | 1,819 ms | 99.9687% |
+| `usearch` | 1,971 ms | 157 ms | 2,128 ms | 99.9925% |
 
-Weavatrix is the fastest measured build-plus-query implementation on the
-reference corpus. `USearch` remains faster for query-only persistent-index
-workloads: 182 ms versus 236 ms.
+Weavatrix is fastest in build, query-only, and build-plus-query on the
+reference corpus while staying above the 99.9% recall gate. At 50,000 x 384,
+Weavatrix retained 99.95% sampled recall with a 0.956-second all-query pass;
+the tested `usearch` policies were slower and did not retain a 99.9%
+three-run minimum.
 See
 [`docs/competitive-benchmark-2026-07-27.md`](docs/competitive-benchmark-2026-07-27.md)
 for policies, three-run minimum recall, full-oracle evidence, memory caveats,

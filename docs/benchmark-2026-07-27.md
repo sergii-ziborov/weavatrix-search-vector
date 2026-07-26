@@ -35,7 +35,7 @@ Default index policy:
 ```text
 connectivity=12
 expansion_build=48
-expansion_query=56
+expansion_query=24
 replicas=1
 build_threads=14
 query_threads=14
@@ -54,8 +54,8 @@ Result:
 
 ```text
 vectors=10000 dimensions=384 top_k=8 runs=3 exact_queries=1000
-median_build_ms=336.754 median_query_ms=229.767 median_total_ms=566.528
-recall_at_8=0.999750 exact_oracle_ms=356.673 estimated_memory_mib=17.958
+median_build_ms=197.007 median_query_ms=81.500 median_total_ms=278.508
+recall_at_8=1.000000 exact_oracle_ms=107.187 estimated_memory_mib=18.037
 ```
 
 ## Complete exact-oracle run
@@ -72,11 +72,13 @@ Result:
 
 ```text
 vectors=10000 dimensions=384 top_k=8 runs=1 exact_queries=10000
-median_build_ms=326.011 median_query_ms=229.040 median_total_ms=555.075
-recall_at_8=0.999713 exact_oracle_ms=3594.540 estimated_memory_mib=17.958
+median_build_ms=205.148 median_query_ms=109.043 median_total_ms=314.193
+recall_at_8=0.999888 exact_oracle_ms=1314.214 estimated_memory_mib=18.037
 ```
 
 The exact-oracle time is reported separately and is not included in
 `median_total_ms`. The retained allocation estimate includes normalized vector
-capacity and graph-link capacity. It excludes allocator metadata, worker
-scratch, benchmark inputs, and process overhead.
+capacity, graph-link capacity, and the compact SimHash routing table. It
+excludes allocator metadata, worker scratch, benchmark inputs, and process
+overhead. Warm-up and prior measured indexes are explicitly dropped before
+each timed build.

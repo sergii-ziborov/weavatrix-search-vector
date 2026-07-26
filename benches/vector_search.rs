@@ -29,11 +29,13 @@ fn main() {
         warm.search_batch(&queries, top_k)
             .expect("warm HNSW batch query"),
     );
+    drop(warm);
     let mut build_times = Vec::with_capacity(runs);
     let mut query_times = Vec::with_capacity(runs);
     let mut total_times = Vec::with_capacity(runs);
     let mut last = None;
     for _ in 0..runs {
+        drop(last.take());
         let total_started = Instant::now();
         let build_started = Instant::now();
         let index = VectorIndex::build(config.clone(), &borrowed).expect("HNSW build");

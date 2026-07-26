@@ -203,3 +203,48 @@ fn approximate_recall_covers_queries_not_present_in_the_index() {
     let recall = retained as f64 / (queries.len() * top_k) as f64;
     assert!(recall >= 0.99, "held-out recall@{top_k}={recall:.6}");
 }
+
+#[test]
+fn default_hybrid_policy_recovers_cluster_boundaries() {
+    let dimensions = 96;
+    let count = 4_096;
+    let owned = (0..count)
+        .map(|index| {
+            (0..dimensions)
+                .map(|dimension| {
+                    let cluster = (index % 256) as f32;
+                    let center = (cluster.mul_add(0.19, dimension as f32 * 0.13)).sin();
+                    let noise = ((index * 37 + dimension * 29) as f32).cos() * 0.05;
+                    center + noise
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let keys = (0..count)
+        .map(|index| u64::try_from(index).unwrap())
+        .collect::<Vec<_>>();
+    let borrowed = borrowed(&owned, &keys);
+    let index = VectorIndex::build(IndexConfig::new(dimensions), &borrowed).unwrap();
+    let queries = owned
+        .iter()
+        .take(512)
+        .map(Vec::as_slice)
+        .collect::<Vec<_>>();
+    let approximate = index.search_batch(&queries, 8).unwrap();
+    let exact = queries
+        .iter()
+        .map(|query| index.search_exact(query, 8).unwrap())
+        .collect::<Vec<_>>();
+    let retained = approximate
+        .iter()
+        .zip(&exact)
+        .map(|(approximate, exact)| {
+            approximate
+                .iter()
+                .filter(|hit| exact.iter().any(|expected| expected.key == hit.key))
+                .count()
+        })
+        .sum::<usize>();
+    let recall = retained as f64 / (queries.len() * 8) as f64;
+    assert!(recall >= 0.999, "hybrid recall@8={recall:.6}");
+}

@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
 mod config;
@@ -6,6 +6,8 @@ mod error;
 mod exact;
 mod hnsw;
 mod parallel;
+#[allow(unsafe_code)]
+mod simd;
 mod vector;
 
 pub use config::{DistanceMetric, IndexConfig};

@@ -42,6 +42,22 @@ fn main() {
         .iter()
         .map(|hits| recall_at_k(hits, &expected, settings.top_k))
         .collect::<Vec<_>>();
+    if std::env::var_os("WV_COMP_DIAGNOSTICS").is_some() {
+        for (query, (actual, expected)) in result.quality_hits[0].iter().zip(&expected).enumerate()
+        {
+            let expected_keys = expected.iter().map(|hit| hit.key).collect::<BTreeSet<_>>();
+            let retained = actual
+                .iter()
+                .filter(|key| expected_keys.contains(key))
+                .count();
+            if retained != settings.top_k {
+                println!(
+                    "query={query} retained={retained} actual={actual:?} expected={:?}",
+                    expected.iter().map(|hit| hit.key).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
     result.print(&recalls);
 }
 
@@ -57,6 +73,7 @@ struct Settings {
     connectivity: usize,
     expansion_build: usize,
     expansion_query: usize,
+    replicas: usize,
 }
 
 impl Settings {
@@ -76,13 +93,14 @@ impl Settings {
             query_workers: env_usize("WV_COMP_QUERY_WORKERS", workers).max(1),
             connectivity: env_usize("WV_COMP_CONNECTIVITY", 12),
             expansion_build: env_usize("WV_COMP_EXPANSION_BUILD", 48),
-            expansion_query: env_usize("WV_COMP_EXPANSION_QUERY", 56),
+            expansion_query: env_usize("WV_COMP_EXPANSION_QUERY", 24),
+            replicas: env_usize("WV_COMP_REPLICAS", 1),
         }
     }
 
     fn header(self) -> String {
         format!(
-            "vectors={} dimensions={} top_k={} runs={} exact_queries={} build_workers={} query_workers={} connectivity={} expansion_build={} expansion_query={}",
+            "vectors={} dimensions={} top_k={} runs={} exact_queries={} build_workers={} query_workers={} connectivity={} expansion_build={} expansion_query={} replicas={}",
             self.count,
             self.dimensions,
             self.top_k,
@@ -92,7 +110,8 @@ impl Settings {
             self.query_workers,
             self.connectivity,
             self.expansion_build,
-            self.expansion_query
+            self.expansion_query,
+            self.replicas
         )
     }
 }
@@ -141,6 +160,7 @@ fn bench_weavatrix(settings: &Settings, corpus: &[Vec<f32>]) -> BenchResult {
         warm.search_batch(&queries, settings.top_k)
             .expect("warm Weavatrix query"),
     );
+    drop(warm);
 
     let mut build_times = Vec::with_capacity(settings.runs);
     let mut query_times = Vec::with_capacity(settings.runs);
@@ -148,6 +168,7 @@ fn bench_weavatrix(settings: &Settings, corpus: &[Vec<f32>]) -> BenchResult {
     let mut last_index = None;
     let mut quality_hits = Vec::with_capacity(settings.runs);
     for _ in 0..settings.runs {
+        drop(last_index.take());
         let total_started = Instant::now();
         let build_started = Instant::now();
         let index = VectorIndex::build(config.clone(), &borrowed).expect("Weavatrix build");
@@ -170,8 +191,11 @@ fn bench_weavatrix(settings: &Settings, corpus: &[Vec<f32>]) -> BenchResult {
     BenchResult {
         engine: "weavatrix-search-vector-0.1.0",
         policy: format!(
-            "deterministic-waves,m={},ef_build={},ef_search={}",
-            settings.connectivity, settings.expansion_build, settings.expansion_query
+            "deterministic-waves,m={},ef_build={},ef_search={},replicas={}",
+            settings.connectivity,
+            settings.expansion_build,
+            settings.expansion_query,
+            settings.replicas
         ),
         build_times,
         query_times,
@@ -286,6 +310,7 @@ fn bench_usearch(settings: &Settings, corpus: &[Vec<f32>]) -> BenchResult {
     let mut last_index = None;
     let mut quality_hits = Vec::with_capacity(settings.runs);
     for _ in 0..settings.runs {
+        drop(last_index.take());
         let total_started = Instant::now();
         let build_started = Instant::now();
         let index = usearch_index(settings);
@@ -370,6 +395,7 @@ fn weavatrix_config(settings: &Settings) -> IndexConfig {
     config.connectivity = settings.connectivity;
     config.expansion_build = settings.expansion_build;
     config.expansion_query = settings.expansion_query;
+    config.replicas = settings.replicas;
     config.build_threads = settings.build_workers;
     config.query_threads = settings.query_workers;
     config

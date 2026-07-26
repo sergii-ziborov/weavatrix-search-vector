@@ -45,7 +45,7 @@ impl IndexConfig {
             metric: DistanceMetric::Cosine,
             connectivity: 12,
             expansion_build: 48,
-            expansion_query: 56,
+            expansion_query: 24,
             replicas: 1,
             build_threads: workers,
             query_threads: workers,

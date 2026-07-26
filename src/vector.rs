@@ -1,12 +1,17 @@
-use crate::{SearchError, SearchHit};
+use crate::{SearchError, SearchHit, simd::DistanceKernel};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+
+pub(crate) const ROUTING_BITS: usize = 14;
+pub(crate) const ROUTING_PROBES: usize = 5;
 
 #[derive(Debug)]
 pub(crate) struct VectorStore {
     dimensions: usize,
     keys: Vec<u64>,
     normalized: Vec<f32>,
+    routing_signs: Vec<u16>,
+    distance_kernel: DistanceKernel,
 }
 
 impl VectorStore {
@@ -32,6 +37,15 @@ impl VectorStore {
         normalized
             .try_reserve_exact(elements)
             .map_err(|_| SearchError::AllocationFailed)?;
+        let mut routing_signs = Vec::new();
+        routing_signs
+            .try_reserve_exact(dimensions)
+            .map_err(|_| SearchError::AllocationFailed)?;
+        routing_signs.extend((0..dimensions).map(|dimension| {
+            let mixed =
+                splitmix64(u64::try_from(dimension).unwrap_or(u64::MAX) ^ 0xa076_1d64_78bd_642f);
+            u16::try_from(mixed & u64::from(u16::MAX)).expect("masked routing signs fit u16")
+        }));
         for (sorted_index, source_index) in order.into_iter().enumerate() {
             let (key, vector) = vectors[source_index];
             if vector.len() != dimensions {
@@ -50,6 +64,8 @@ impl VectorStore {
             dimensions,
             keys,
             normalized,
+            routing_signs,
+            distance_kernel: DistanceKernel::detect(),
         })
     }
 
@@ -70,6 +86,11 @@ impl VectorStore {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<f32>()),
             )
+            .saturating_add(
+                self.routing_signs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
     }
 
     pub(crate) fn key(&self, index: usize) -> u64 {
@@ -82,7 +103,8 @@ impl VectorStore {
     }
 
     pub(crate) fn distance_indices(&self, left: usize, right: usize) -> f32 {
-        cosine_distance(self.vector(left), self.vector(right), 1.0)
+        self.distance_kernel
+            .cosine_distance(self.vector(left), self.vector(right), 1.0)
     }
 
     pub(crate) fn query_inverse_norm(&self, query: &[f32]) -> Result<f32, SearchError> {
@@ -97,7 +119,61 @@ impl VectorStore {
     }
 
     pub(crate) fn distance_query(&self, index: usize, query: &[f32], inverse_norm: f32) -> f32 {
-        cosine_distance(self.vector(index), query, inverse_norm)
+        self.distance_kernel
+            .cosine_distance(self.vector(index), query, inverse_norm)
+    }
+
+    pub(crate) fn routing_code(&self, vector: &[f32]) -> u16 {
+        let sums = self.routing_sums(vector);
+        sums.iter().enumerate().fold(0_u16, |code, (plane, sum)| {
+            if *sum >= 0.0 {
+                code | (1_u16 << plane)
+            } else {
+                code
+            }
+        })
+    }
+
+    pub(crate) fn routing_probes(&self, vector: &[f32]) -> [u16; ROUTING_PROBES] {
+        let sums = self.routing_sums(vector);
+        let code = sums.iter().enumerate().fold(0_u16, |code, (plane, sum)| {
+            if *sum >= 0.0 {
+                code | (1_u16 << plane)
+            } else {
+                code
+            }
+        });
+        let mut planes = std::array::from_fn::<_, ROUTING_BITS, _>(|plane| plane);
+        planes.sort_unstable_by(|left, right| {
+            sums[*left]
+                .abs()
+                .total_cmp(&sums[*right].abs())
+                .then_with(|| left.cmp(right))
+        });
+        let mut probes = [code; ROUTING_PROBES];
+        for (probe, plane) in probes[1..].iter_mut().zip(planes) {
+            *probe = code ^ (1_u16 << plane);
+        }
+        probes
+    }
+
+    fn routing_sums(&self, vector: &[f32]) -> [f32; ROUTING_BITS] {
+        debug_assert_eq!(vector.len(), self.routing_signs.len());
+        let mut sums = [0.0_f32; ROUTING_BITS];
+        for (value, signs) in vector.iter().copied().zip(&self.routing_signs) {
+            for (plane, sum) in sums.iter_mut().enumerate() {
+                if signs & (1_u16 << plane) == 0 {
+                    *sum += value;
+                } else {
+                    *sum -= value;
+                }
+            }
+        }
+        sums
+    }
+
+    pub(crate) fn stored_routing_code(&self, index: usize) -> u16 {
+        self.routing_code(self.vector(index))
     }
 
     pub(crate) fn exact(&self, query: &[f32], count: usize) -> Result<Vec<SearchHit>, SearchError> {
@@ -108,11 +184,7 @@ impl VectorStore {
         }
         let mut best = BinaryHeap::with_capacity(limit);
         for index in 0..self.len() {
-            let candidate = Candidate {
-                distance: self.distance_query(index, query, inverse_norm),
-                key: self.key(index),
-                index,
-            };
+            let candidate = Candidate::new(self.distance_query(index, query, inverse_norm), index);
             if best.len() < limit {
                 best.push(candidate);
             } else if best
@@ -128,7 +200,7 @@ impl VectorStore {
         Ok(candidates
             .into_iter()
             .map(|candidate| SearchHit {
-                key: candidate.key,
+                key: self.key(candidate.index()),
                 distance: candidate.distance,
             })
             .collect())
@@ -153,31 +225,23 @@ fn inverse_norm(vector: &[f32], position: Option<usize>) -> Result<f32, SearchEr
     Ok((1.0 / squared.sqrt()) as f32)
 }
 
-#[inline]
-fn cosine_distance(normalized: &[f32], other: &[f32], other_inverse_norm: f32) -> f32 {
-    debug_assert_eq!(normalized.len(), other.len());
-    let mut sums = [0.0_f32; 4];
-    let mut index = 0;
-    while index + 4 <= normalized.len() {
-        sums[0] += normalized[index] * other[index];
-        sums[1] += normalized[index + 1] * other[index + 1];
-        sums[2] += normalized[index + 2] * other[index + 2];
-        sums[3] += normalized[index + 3] * other[index + 3];
-        index += 4;
-    }
-    let mut dot = sums.into_iter().sum::<f32>();
-    while index < normalized.len() {
-        dot += normalized[index] * other[index];
-        index += 1;
-    }
-    (1.0 - dot * other_inverse_norm).clamp(0.0, 2.0)
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Candidate {
     pub(crate) distance: f32,
-    pub(crate) key: u64,
-    pub(crate) index: usize,
+    node: u32,
+}
+
+impl Candidate {
+    pub(crate) fn new(distance: f32, index: usize) -> Self {
+        Self {
+            distance,
+            node: u32::try_from(index).expect("vector count is bounded by u32::MAX"),
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.node as usize
+    }
 }
 
 impl PartialEq for Candidate {
@@ -198,8 +262,7 @@ impl Ord for Candidate {
     fn cmp(&self, other: &Self) -> Ordering {
         self.distance
             .total_cmp(&other.distance)
-            .then_with(|| self.key.cmp(&other.key))
-            .then_with(|| self.index.cmp(&other.index))
+            .then_with(|| self.node.cmp(&other.node))
     }
 }
 
