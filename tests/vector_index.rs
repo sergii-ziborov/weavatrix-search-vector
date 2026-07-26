@@ -1,0 +1,205 @@
+#![allow(clippy::cast_precision_loss)]
+
+use std::sync::Arc;
+use weavatrix_search_vector::{ExactIndex, IndexConfig, SearchError, VectorIndex};
+
+fn borrowed<'a>(owned: &'a [Vec<f32>], keys: &[u64]) -> Vec<(u64, &'a [f32])> {
+    keys.iter()
+        .copied()
+        .zip(owned.iter().map(Vec::as_slice))
+        .collect()
+}
+
+#[test]
+fn exact_oracle_orders_equal_distances_by_key() {
+    let owned = vec![vec![1.0, 0.0], vec![1.0, 0.0], vec![0.0, 1.0]];
+    let borrowed = borrowed(&owned, &[9, 2, 7]);
+    let exact = ExactIndex::build(IndexConfig::new(2), &borrowed).unwrap();
+    let hits = exact.search(&[1.0, 0.0], 10).unwrap();
+
+    assert_eq!(
+        hits.iter().map(|hit| hit.key).collect::<Vec<_>>(),
+        [2, 9, 7]
+    );
+    assert!(hits[0].distance.abs() < f32::EPSILON);
+    assert!((hits[2].distance - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn hnsw_is_input_order_independent_and_batch_is_ordered() {
+    let owned = (0..256)
+        .map(|index| {
+            vec![
+                index as f32 + 1.0,
+                (index % 7) as f32 - 3.0,
+                (index % 11) as f32 + 0.25,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let keys = (100..356).collect::<Vec<_>>();
+    let first = borrowed(&owned, &keys);
+    let mut reverse_owned = owned.clone();
+    reverse_owned.reverse();
+    let mut reverse_keys = keys.clone();
+    reverse_keys.reverse();
+    let second = borrowed(&reverse_owned, &reverse_keys);
+    let mut config = IndexConfig::new(3);
+    config.connectivity = 12;
+    config.expansion_build = 48;
+    config.expansion_query = 48;
+    let first = VectorIndex::build(config.clone(), &first).unwrap();
+    let second = VectorIndex::build(config, &second).unwrap();
+
+    let queries = [&owned[3][..], &owned[247][..], &owned[119][..]];
+    let first_hits = first.search_batch(&queries, 8).unwrap();
+    let second_hits = second.search_batch(&queries, 8).unwrap();
+    assert_eq!(first_hits, second_hits);
+    assert_eq!(first_hits[0][0].key, keys[3]);
+    assert_eq!(first_hits[1][0].key, keys[247]);
+    assert_eq!(first_hits[2][0].key, keys[119]);
+}
+
+#[test]
+fn validates_vectors_queries_keys_and_workers() {
+    let zero = [0.0, 0.0];
+    assert!(matches!(
+        VectorIndex::build(IndexConfig::new(2), &[(1, zero.as_slice())]),
+        Err(SearchError::ZeroVector { vector: Some(0) })
+    ));
+    let finite = [1.0, 0.0];
+    assert!(matches!(
+        VectorIndex::build(
+            IndexConfig::new(2),
+            &[(1, finite.as_slice()), (1, finite.as_slice())]
+        ),
+        Err(SearchError::DuplicateKey(1))
+    ));
+    let index = VectorIndex::build(IndexConfig::new(2), &[(1, finite.as_slice())]).unwrap();
+    assert!(matches!(
+        index.search(&[1.0], 1),
+        Err(SearchError::DimensionMismatch { vector: None, .. })
+    ));
+    assert!(matches!(
+        index.search(&[f32::NAN, 0.0], 1),
+        Err(SearchError::NonFiniteValue { vector: None, .. })
+    ));
+    let mut config = IndexConfig::new(2);
+    config.query_threads = 0;
+    assert!(matches!(
+        VectorIndex::build(config, &[(1, finite.as_slice())]),
+        Err(SearchError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn handles_empty_single_sparse_and_concurrent_queries() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<VectorIndex>();
+
+    let empty = VectorIndex::build(IndexConfig::new(2), &[]).unwrap();
+    assert!(empty.search(&[1.0, 0.0], 10).unwrap().is_empty());
+
+    let vector = [1.0, 2.0];
+    let index = Arc::new(
+        VectorIndex::build(IndexConfig::new(2), &[(u64::MAX, vector.as_slice())]).unwrap(),
+    );
+    assert_eq!(index.search(&vector, 10).unwrap()[0].key, u64::MAX);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let index = Arc::clone(&index);
+            scope.spawn(move || {
+                for _ in 0..100 {
+                    assert_eq!(index.search(&[1.0, 2.0], 1).unwrap()[0].key, u64::MAX);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn approximate_recall_matches_exact_on_small_clustered_corpus() {
+    let dimensions = 24;
+    let owned = (0..512)
+        .map(|index| {
+            (0..dimensions)
+                .map(|dimension| {
+                    let cluster = (index % 32) as f32;
+                    let center = ((cluster + dimension as f32 * 0.17).sin() + 1.0) * 0.5;
+                    let noise = ((index * 31 + dimension * 17) as f32).cos() * 0.01;
+                    center + noise
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let keys = (0..owned.len())
+        .map(|index| index as u64)
+        .collect::<Vec<_>>();
+    let borrowed = borrowed(&owned, &keys);
+    let index = VectorIndex::build(IndexConfig::new(dimensions), &borrowed).unwrap();
+    let mut retained = 0;
+    let top_k = 8;
+    for query in &owned {
+        let approximate = index.search(query, top_k).unwrap();
+        let exact = index.search_exact(query, top_k).unwrap();
+        retained += approximate
+            .iter()
+            .filter(|hit| exact.iter().any(|expected| expected.key == hit.key))
+            .count();
+    }
+    let recall = retained as f64 / (owned.len() * top_k) as f64;
+    assert!(recall >= 0.999, "recall@{top_k}={recall:.6}");
+    assert!(index.estimated_memory_bytes() < 32 * 1024 * 1024);
+}
+
+#[test]
+fn approximate_recall_covers_queries_not_present_in_the_index() {
+    let dimensions = 64;
+    let owned = (0..2_048)
+        .map(|index| {
+            (0..dimensions)
+                .map(|dimension| {
+                    let cluster = (index % 128) as f32;
+                    let center = (cluster.mul_add(0.31, dimension as f32 * 0.17)).sin();
+                    let noise = ((index * 31 + dimension * 17) as f32).cos() * 0.03;
+                    center + noise
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let keys = (0..owned.len())
+        .map(|index| index as u64)
+        .collect::<Vec<_>>();
+    let borrowed = borrowed(&owned, &keys);
+    let index = VectorIndex::build(IndexConfig::new(dimensions), &borrowed).unwrap();
+    let queries = (0..256)
+        .map(|query| {
+            (0..dimensions)
+                .map(|dimension| {
+                    let cluster = (query % 128) as f32;
+                    let center = (cluster.mul_add(0.31, dimension as f32 * 0.17)).sin();
+                    let noise = ((query * 43 + dimension * 23) as f32).sin() * 0.025;
+                    center + noise
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let query_refs = queries.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let top_k = 8;
+    let approximate = index.search_batch(&query_refs, top_k).unwrap();
+    let exact = query_refs
+        .iter()
+        .map(|query| index.search_exact(query, top_k).unwrap())
+        .collect::<Vec<_>>();
+    let retained = approximate
+        .iter()
+        .zip(&exact)
+        .map(|(approximate, exact)| {
+            approximate
+                .iter()
+                .filter(|hit| exact.iter().any(|expected| expected.key == hit.key))
+                .count()
+        })
+        .sum::<usize>();
+    let recall = retained as f64 / (queries.len() * top_k) as f64;
+    assert!(recall >= 0.99, "held-out recall@{top_k}={recall:.6}");
+}
