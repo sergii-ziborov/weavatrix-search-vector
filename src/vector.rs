@@ -69,6 +69,47 @@ impl VectorStore {
         })
     }
 
+    pub(crate) fn from_normalized(
+        dimensions: usize,
+        keys: Vec<u64>,
+        normalized: Vec<f32>,
+    ) -> Result<Self, SearchError> {
+        let expected = dimensions
+            .checked_mul(keys.len())
+            .ok_or(SearchError::CapacityOverflow)?;
+        if normalized.len() != expected {
+            return Err(SearchError::CorruptSnapshot(
+                "vector payload length does not match dimensions and key count",
+            ));
+        }
+        if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(SearchError::CorruptSnapshot(
+                "vector keys are not strictly increasing",
+            ));
+        }
+        if normalized.iter().any(|value| !value.is_finite()) {
+            return Err(SearchError::CorruptSnapshot(
+                "vector payload contains a non-finite value",
+            ));
+        }
+        let mut routing_signs = Vec::new();
+        routing_signs
+            .try_reserve_exact(dimensions)
+            .map_err(|_| SearchError::AllocationFailed)?;
+        routing_signs.extend((0..dimensions).map(|dimension| {
+            let mixed =
+                splitmix64(u64::try_from(dimension).unwrap_or(u64::MAX) ^ 0xa076_1d64_78bd_642f);
+            u16::try_from(mixed & u64::from(u16::MAX)).expect("masked routing signs fit u16")
+        }));
+        Ok(Self {
+            dimensions,
+            keys,
+            normalized,
+            routing_signs,
+            distance_kernel: DistanceKernel::detect(),
+        })
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.keys.len()
     }
@@ -97,7 +138,19 @@ impl VectorStore {
         self.keys[index]
     }
 
-    fn vector(&self, index: usize) -> &[f32] {
+    pub(crate) fn keys(&self) -> &[u64] {
+        &self.keys
+    }
+
+    pub(crate) fn normalized(&self) -> &[f32] {
+        &self.normalized
+    }
+
+    pub(crate) fn find_index(&self, key: u64) -> Option<usize> {
+        self.keys.binary_search(&key).ok()
+    }
+
+    pub(crate) fn vector(&self, index: usize) -> &[f32] {
         let start = index * self.dimensions;
         &self.normalized[start..start + self.dimensions]
     }
@@ -177,6 +230,18 @@ impl VectorStore {
     }
 
     pub(crate) fn exact(&self, query: &[f32], count: usize) -> Result<Vec<SearchHit>, SearchError> {
+        self.exact_filtered(query, count, |_| true)
+    }
+
+    pub(crate) fn exact_filtered<F>(
+        &self,
+        query: &[f32],
+        count: usize,
+        mut accepts: F,
+    ) -> Result<Vec<SearchHit>, SearchError>
+    where
+        F: FnMut(u64) -> bool,
+    {
         let inverse_norm = self.query_inverse_norm(query)?;
         let limit = count.min(self.len());
         if limit == 0 {
@@ -184,6 +249,9 @@ impl VectorStore {
         }
         let mut best = BinaryHeap::with_capacity(limit);
         for index in 0..self.len() {
+            if !accepts(self.key(index)) {
+                continue;
+            }
             let candidate = Candidate::new(self.distance_query(index, query, inverse_norm), index);
             if best.len() < limit {
                 best.push(candidate);
@@ -208,7 +276,7 @@ impl VectorStore {
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn inverse_norm(vector: &[f32], position: Option<usize>) -> Result<f32, SearchError> {
+pub(crate) fn inverse_norm(vector: &[f32], position: Option<usize>) -> Result<f32, SearchError> {
     let mut squared = 0.0_f64;
     for (dimension, value) in vector.iter().copied().enumerate() {
         if !value.is_finite() {

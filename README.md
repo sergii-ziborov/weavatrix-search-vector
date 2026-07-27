@@ -5,15 +5,17 @@
 [![CI](https://github.com/sergii-ziborov/weavatrix-search-vector/actions/workflows/ci.yml/badge.svg)](https://github.com/sergii-ziborov/weavatrix-search-vector/actions/workflows/ci.yml)
 [![License](https://img.shields.io/crates/l/weavatrix-search-vector.svg)](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/LICENSE)
 
-`weavatrix-search-vector` is a first-party, in-memory vector-candidate engine
-for Weavatrix and other Rust applications. It provides deterministic hybrid
-HNSW plus multi-probe `SimHash` search and an exact brute-force oracle over dense
-`f32` cosine vectors.
+`weavatrix-search-vector` is a first-party vector-candidate engine for
+Weavatrix and other Rust applications. It provides deterministic hybrid HNSW
+plus multi-probe `SimHash`, exact and scalar-int8 search, versioned persistence,
+read-only memory mapping, mutable overlays, metadata filters, embedding
+adapters, KNN graph construction, and bounded shard coordination.
 
 The public API is safe Rust, requires Rust 1.88, and has no runtime
 dependencies, native libraries, helper processes, or external vector engines.
-One private audited `std::arch` module dispatches to AVX2, SSE2, or NEON after
-runtime feature detection and otherwise uses a scalar fallback.
+Two private audited modules isolate runtime-detected `std::arch` kernels and
+read-only OS mapping on Windows, Linux, and macOS. All other code remains safe
+Rust.
 
 ## Installation
 
@@ -25,7 +27,7 @@ Or add the crate directly to `Cargo.toml`:
 
 ```toml
 [dependencies]
-weavatrix-search-vector = "0.1"
+weavatrix-search-vector = "0.2"
 ```
 
 ## Boundary
@@ -38,12 +40,20 @@ Vector Search owns:
 - approximate and exact top-K candidate search;
 - stable equal-distance ordering by caller-provided `u64` key;
 - bounded batch workers;
+- versioned snapshots with payload checksums;
+- owned and zero-copy read-only snapshot loading;
+- incremental upsert/delete overlays with deterministic compaction;
+- composable metadata predicates with exact filtered fallback;
+- scalar-int8 candidates with optional exact f32 reranking;
+- model-neutral embedding provider integration;
+- directed KNN candidate graph construction;
+- transport-neutral bounded shard fan-out and stable merging;
 - recall and retained-allocation evidence.
 
-It does not know about graphs, semantic thresholds, embedding models,
-provenance, mutual/union policies, text search, or repository discovery.
-Semantic consumers remain responsible for exact rescoring and relationship
-policy.
+It does not know about the Weavatrix domain graph, semantic thresholds,
+embedding models, provenance, mutual/union policies, text search, or repository
+discovery. Semantic consumers remain responsible for exact rescoring and
+relationship policy.
 
 ## Example
 
@@ -66,6 +76,54 @@ assert_eq!(hits[1].key, 20);
 `VectorIndex::search_batch` preserves query order and reuses one visited set
 and heap set per bounded standard-library worker. `VectorIndex::search_exact`
 and `ExactIndex` provide deterministic ground truth for recall tests.
+
+## Persistence and live updates
+
+```rust,no_run
+use weavatrix_search_vector::{
+    IndexConfig, MappedVectorIndex, Metadata, MutableVectorIndex, VectorIndex,
+    VectorRecord,
+};
+
+let vector = [1.0, 0.0, 0.0];
+let index = VectorIndex::build(IndexConfig::new(3), &[(10, vector.as_slice())])?;
+index.save("vectors.wvx")?;
+
+let mapped = MappedVectorIndex::open("vectors.wvx")?;
+assert_eq!(mapped.search(&vector, 1)?[0].key, 10);
+
+let mutable = MutableVectorIndex::build(
+    IndexConfig::new(3),
+    &[VectorRecord::new(10, vector.to_vec())],
+)?;
+mutable.upsert(20, &[0.9, 0.1, 0.0], Metadata::new())?;
+mutable.delete(10);
+mutable.compact()?;
+# Ok::<(), weavatrix_search_vector::SearchError>(())
+```
+
+`VectorIndex::save` writes normalized vectors, routing buckets, and all HNSW
+replicas through a flushed temporary sibling. `MappedVectorIndex` validates
+the version, ranges, graph references, finite values, and checksum before
+serving queries directly from mapped vectors and graph arrays. Structure-only
+validation is available for trusted immutable artifacts.
+
+`MutableVectorIndex` uses an exact delta and tombstones over an immutable base.
+Readers never observe a partial compaction; three conflicting optimistic
+rebuilds return a typed `MutationConflict`.
+
+## Extended search primitives
+
+- `MetadataIndex` and `MetadataFilter` compose equality, existence, numeric
+  ranges, text prefixes, Boolean operations, and exact fallback.
+- `ScalarQuantizedIndex` stores one signed byte per component and can rerank a
+  wider candidate set against `VectorIndex`.
+- `EmbeddingProvider` and `EmbeddingIndex` batch external local or hosted
+  encoders without selecting a model or adding a runtime dependency.
+- `KnnGraph` builds deterministic directed candidate edges in compressed-row
+  form; semantic thresholds and graph meaning stay with the consumer.
+- `SearchShard` and `DistributedIndex` merge heterogeneous local, mapped,
+  quantized, mutable, or remote-backed shards under one worker budget.
 
 ## Algorithm
 
@@ -154,8 +212,23 @@ See
 for policies, three-run minimum recall, full-oracle evidence, memory caveats,
 functional gaps, and reproduction commands.
 
-## Not in 0.1
+## 0.2 feature evidence
 
-Persistence, memory mapping, incremental mutation, deletion, metadata filters,
-quantization, embeddings, graph construction, and distributed search remain
-outside the initial package.
+On the same 10,000 x 384 corpus, the median of three separately launched
+release runs opened the fully checksummed mapped snapshot in 50.096 ms,
+executed 1,000 mapped HNSW queries in 42.577 ms, applied 100 in-memory upserts
+in 0.165 ms, and compacted them in 241.023 ms. The 16.850 MiB snapshot and
+3.777 MiB scalar-int8 retained estimate are different representations and
+should not be compared as equal-recall algorithms.
+
+See
+[`docs/benchmark-0.2.0-2026-07-27.md`](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/docs/benchmark-0.2.0-2026-07-27.md)
+for raw runs, operation definitions, the full-recall core gate, and
+limitations.
+
+## Deliberate boundaries
+
+The crate does not bundle embedding models, tokenizers, GPU runtimes, network
+transports, distributed consensus, semantic thresholds, provenance policy, or
+the Weavatrix domain graph. It supplies the vector, storage, mutation,
+filtering, candidate-graph, and shard-coordination primitives those layers use.
