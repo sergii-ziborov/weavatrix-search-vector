@@ -1,5 +1,10 @@
 # Weavatrix Search Vector
 
+[![Crates.io](https://img.shields.io/crates/v/weavatrix-search-vector.svg)](https://crates.io/crates/weavatrix-search-vector)
+[![Documentation](https://docs.rs/weavatrix-search-vector/badge.svg)](https://docs.rs/weavatrix-search-vector)
+[![CI](https://github.com/sergii-ziborov/weavatrix-search-vector/actions/workflows/ci.yml/badge.svg)](https://github.com/sergii-ziborov/weavatrix-search-vector/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/weavatrix-search-vector.svg)](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/LICENSE)
+
 `weavatrix-search-vector` is a first-party, in-memory vector-candidate engine
 for Weavatrix and other Rust applications. It provides deterministic hybrid
 HNSW plus multi-probe `SimHash` search and an exact brute-force oracle over dense
@@ -9,6 +14,19 @@ The public API is safe Rust, requires Rust 1.88, and has no runtime
 dependencies, native libraries, helper processes, or external vector engines.
 One private audited `std::arch` module dispatches to AVX2, SSE2, or NEON after
 runtime feature detection and otherwise uses a scalar fallback.
+
+## Installation
+
+```text
+cargo add weavatrix-search-vector
+```
+
+Or add the crate directly to `Cargo.toml`:
+
+```toml
+[dependencies]
+weavatrix-search-vector = "0.1"
+```
 
 ## Boundary
 
@@ -96,7 +114,8 @@ Machine: Intel Core Ultra 7 255U, 12 cores / 14 logical processors, Windows 11
 Enterprise 10.0.26200, `rustc 1.97.1` GNU. The corpus is deterministic,
 synthetic, and clustered. The allocation figure is calculated from retained
 vector/link capacities; it is not process RSS. See
-[`docs/benchmark-2026-07-27.md`](docs/benchmark-2026-07-27.md) for commands,
+[`docs/benchmark-2026-07-27.md`](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/docs/benchmark-2026-07-27.md)
+for commands,
 raw results, and limitations.
 
 ```text
@@ -131,7 +150,7 @@ Weavatrix retained 99.95% sampled recall with a 0.956-second all-query pass;
 the tested `usearch` policies were slower and did not retain a 99.9%
 three-run minimum.
 See
-[`docs/competitive-benchmark-2026-07-27.md`](docs/competitive-benchmark-2026-07-27.md)
+[`docs/competitive-benchmark-2026-07-27.md`](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/docs/competitive-benchmark-2026-07-27.md)
 for policies, three-run minimum recall, full-oracle evidence, memory caveats,
 functional gaps, and reproduction commands.
 
