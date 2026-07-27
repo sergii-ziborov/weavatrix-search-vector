@@ -27,7 +27,7 @@ pub use embedding::{EmbeddingIndex, EmbeddingProvider};
 pub use error::SearchError;
 pub use exact::ExactIndex;
 pub use graph::{KnnGraph, NeighborEdge};
-pub use hnsw::{FilterSearchPolicy, VectorIndex};
+pub use hnsw::{FilterSearchPolicy, SearchPolicy, VectorIndex};
 pub use metadata::{Metadata, MetadataFilter, MetadataIndex, MetadataValue};
 pub use multi::{MultiSearchHit, MultiVectorIndex, MultiVectorKey, MultiVectorRef};
 pub use mutable::{MutableVectorIndex, MutationOutcome, VectorRecord};

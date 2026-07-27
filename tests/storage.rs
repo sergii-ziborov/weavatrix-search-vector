@@ -3,7 +3,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use weavatrix_search_vector::{
-    DistanceMetric, FilterSearchPolicy, IndexConfig, MappedVectorIndex, SearchError,
+    DistanceMetric, FilterSearchPolicy, IndexConfig, MappedVectorIndex, SearchError, SearchPolicy,
     SnapshotValidation, VectorIndex,
 };
 
@@ -161,6 +161,15 @@ fn mapped_snapshot_preserves_metric_and_traversal_filtering() {
         index
             .search(&[1.1, 0.0], 4)
             .expect("owned L2 query should succeed")
+    );
+    let policy = SearchPolicy::high_recall(8);
+    assert_eq!(
+        mapped
+            .search_with_policy(&[1.1, 0.0], 4, policy)
+            .expect("mapped policy query should succeed"),
+        index
+            .search_with_policy(&[1.1, 0.0], 4, policy)
+            .expect("owned policy query should succeed")
     );
     let filtered = mapped
         .search_filtered_with_policy(

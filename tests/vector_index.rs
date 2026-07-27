@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 use weavatrix_search_vector::{
-    DistanceMetric, ExactIndex, FilterSearchPolicy, IndexConfig, SearchError, VectorIndex,
+    DistanceMetric, ExactIndex, FilterSearchPolicy, IndexConfig, SearchError, SearchPolicy,
+    VectorIndex,
 };
 
 fn borrowed<'a>(owned: &'a [Vec<f32>], keys: &[u64]) -> Vec<(u64, &'a [f32])> {
@@ -320,4 +321,49 @@ fn default_hybrid_policy_recovers_cluster_boundaries() {
         .sum::<usize>();
     let recall = retained as f64 / (queries.len() * 8) as f64;
     assert!(recall >= 0.999, "hybrid recall@8={recall:.6}");
+}
+
+#[test]
+fn per_query_policy_controls_graph_and_routing_recovery() {
+    let owned = (0..512)
+        .map(|index| {
+            (0..32)
+                .map(|dimension| ((index * 17 + dimension * 31) as f32).sin())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let keys = (0..owned.len()).map(|key| key as u64).collect::<Vec<_>>();
+    let borrowed = borrowed(&owned, &keys);
+    let index = VectorIndex::build(IndexConfig::new(32), &borrowed).unwrap();
+    let queries = owned.iter().take(32).map(Vec::as_slice).collect::<Vec<_>>();
+    let default = index.search_batch(&queries, 8).unwrap();
+    let explicit = index
+        .search_batch_with_policy(
+            &queries,
+            8,
+            SearchPolicy::new(index.config().expansion_query),
+        )
+        .unwrap();
+    assert_eq!(default, explicit);
+
+    let high_recall = index
+        .search_with_policy(queries[0], 8, SearchPolicy::high_recall(32))
+        .unwrap();
+    assert_eq!(high_recall.len(), 8);
+    assert_eq!(
+        index
+            .search_with_policy(queries[0], 8, SearchPolicy::new(0))
+            .unwrap_err(),
+        SearchError::InvalidConfig("search policy expansion must be greater than zero")
+    );
+    assert_eq!(
+        index
+            .search_with_policy(
+                queries[0],
+                8,
+                SearchPolicy::new(32).with_routing_probes(SearchPolicy::MAX_ROUTING_PROBES + 1),
+            )
+            .unwrap_err(),
+        SearchError::InvalidConfig("search policy routing_probes must be between 1 and 470")
+    );
 }

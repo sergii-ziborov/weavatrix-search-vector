@@ -1,9 +1,11 @@
 use crate::config::{DistanceMetric, IndexConfig};
-use crate::hnsw::{FilterSearchPolicy, Graph, NodeLinks, RoutingIndex, VectorIndex};
+use crate::hnsw::{FilterSearchPolicy, Graph, NodeLinks, RoutingIndex, SearchPolicy, VectorIndex};
 use crate::mmap::Mapping;
 use crate::parallel;
 use crate::simd::DistanceKernel;
-use crate::vector::{Candidate, ROUTING_BITS, ROUTING_PROBES, VectorStore, distance, squared_norm};
+use crate::vector::{
+    Candidate, RoutingCandidate, VectorStore, distance, routing_probes_from_signs, squared_norm,
+};
 use crate::{SearchError, SearchHit};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -239,13 +241,33 @@ impl MappedVectorIndex {
     ///
     /// Returns a typed error for an invalid query or scratch allocation.
     pub fn search(&self, query: &[f32], count: usize) -> Result<Vec<SearchHit>, SearchError> {
-        self.search_where(query, count, &|_| true)
+        self.search_with_policy(
+            query,
+            count,
+            SearchPolicy::new(self.header.config.expansion_query),
+        )
+    }
+
+    /// Returns approximate top-K hits with a per-query recall policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for an invalid policy, query, or scratch
+    /// allocation.
+    pub fn search_with_policy(
+        &self,
+        query: &[f32],
+        count: usize,
+        policy: SearchPolicy,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        self.search_where(query, count, policy.validate()?, &|_| true)
     }
 
     fn search_where<F>(
         &self,
         query: &[f32],
         count: usize,
+        policy: SearchPolicy,
         accepts: &F,
     ) -> Result<Vec<SearchHit>, SearchError>
     where
@@ -256,7 +278,7 @@ impl MappedVectorIndex {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let expansion = self.header.config.expansion_query.max(limit);
+        let expansion = policy.expansion.max(limit);
         let mut scratch = MappedScratch::new(self.len())?;
         let mut merged = Vec::new();
         merged
@@ -273,10 +295,16 @@ impl MappedVectorIndex {
                 accepts,
             );
         }
-        let probes = self.routing_probes(query);
+        routing_probes_from_signs(
+            query,
+            self.routing_signs(),
+            policy.routing_probes,
+            &mut scratch.routing_probes,
+            &mut scratch.routing_probe_heap,
+        )?;
         let codes = self.routing_codes();
         let nodes = self.routing_nodes();
-        for code in probes {
+        for code in scratch.routing_probes.iter().copied() {
             let start = codes.partition_point(|entry| *entry < code);
             let end = codes.partition_point(|entry| *entry <= code);
             merged
@@ -407,7 +435,12 @@ impl MappedVectorIndex {
             self.query_inverse_norm(query)?;
             return Ok(Vec::new());
         }
-        let hits = self.search_where(query, requested, &filter)?;
+        let hits = self.search_where(
+            query,
+            requested,
+            SearchPolicy::new(self.header.config.expansion_query),
+            &filter,
+        )?;
         if hits.len() == requested || policy == FilterSearchPolicy::Traversal {
             return Ok(hits);
         }
@@ -424,8 +457,27 @@ impl MappedVectorIndex {
         queries: &[&[f32]],
         count: usize,
     ) -> Result<Vec<Vec<SearchHit>>, SearchError> {
+        self.search_batch_with_policy(
+            queries,
+            count,
+            SearchPolicy::new(self.header.config.expansion_query),
+        )
+    }
+
+    /// Searches mapped queries with a shared per-query recall policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first query error in input order or a worker-panic error.
+    pub fn search_batch_with_policy(
+        &self,
+        queries: &[&[f32]],
+        count: usize,
+        policy: SearchPolicy,
+    ) -> Result<Vec<Vec<SearchHit>>, SearchError> {
+        let policy = policy.validate()?;
         parallel::search_batch(queries, self.header.config.query_threads, |query| {
-            self.search(query, count)
+            self.search_with_policy(query, count, policy)
         })
     }
 
@@ -547,38 +599,6 @@ impl MappedVectorIndex {
             query,
             query_squared_norm,
         )
-    }
-
-    fn routing_probes(&self, query: &[f32]) -> [u16; ROUTING_PROBES] {
-        let mut sums = [0.0_f32; ROUTING_BITS];
-        for (value, signs) in query.iter().copied().zip(self.routing_signs()) {
-            for (plane, sum) in sums.iter_mut().enumerate() {
-                if signs & (1_u16 << plane) == 0 {
-                    *sum += value;
-                } else {
-                    *sum -= value;
-                }
-            }
-        }
-        let code = sums.iter().enumerate().fold(0_u16, |code, (plane, sum)| {
-            if *sum >= 0.0 {
-                code | (1_u16 << plane)
-            } else {
-                code
-            }
-        });
-        let mut planes = std::array::from_fn::<_, ROUTING_BITS, _>(|plane| plane);
-        planes.sort_unstable_by(|left, right| {
-            sums[*left]
-                .abs()
-                .total_cmp(&sums[*right].abs())
-                .then_with(|| left.cmp(right))
-        });
-        let mut probes = [code; ROUTING_PROBES];
-        for (probe, plane) in probes[1..].iter_mut().zip(planes) {
-            *probe = code ^ (1_u16 << plane);
-        }
-        probes
     }
 
     fn routing_signs(&self) -> impl Iterator<Item = u16> + '_ {
@@ -753,6 +773,8 @@ struct MappedScratch {
     generation: u32,
     candidates: BinaryHeap<Reverse<Candidate>>,
     results: BinaryHeap<Candidate>,
+    routing_probes: Vec<u16>,
+    routing_probe_heap: BinaryHeap<Reverse<RoutingCandidate>>,
 }
 
 impl MappedScratch {
@@ -767,6 +789,8 @@ impl MappedScratch {
             generation: 0,
             candidates: BinaryHeap::new(),
             results: BinaryHeap::new(),
+            routing_probes: Vec::new(),
+            routing_probe_heap: BinaryHeap::new(),
         })
     }
 
