@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
+mod bundle;
 mod config;
 mod distributed;
 mod embedding;
@@ -11,6 +12,7 @@ mod hnsw;
 mod metadata;
 #[allow(unsafe_code)]
 mod mmap;
+mod multi;
 mod mutable;
 mod parallel;
 mod quantized;
@@ -27,9 +29,10 @@ pub use exact::ExactIndex;
 pub use graph::{KnnGraph, NeighborEdge};
 pub use hnsw::{FilterSearchPolicy, VectorIndex};
 pub use metadata::{Metadata, MetadataFilter, MetadataIndex, MetadataValue};
+pub use multi::{MultiSearchHit, MultiVectorIndex, MultiVectorKey, MultiVectorRef};
 pub use mutable::{MutableVectorIndex, MutationOutcome, VectorRecord};
-pub use quantized::ScalarQuantizedIndex;
-pub use storage::{MappedVectorIndex, SnapshotValidation};
+pub use quantized::{QuantizationKind, QuantizedIndex, ScalarQuantizedIndex};
+pub use storage::{MappedVectorIndex, SnapshotMetadata, SnapshotValidation};
 
 /// One nearest-neighbor result. Lower distance is better.
 #[derive(Debug, Clone, Copy, PartialEq)]

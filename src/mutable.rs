@@ -54,6 +54,15 @@ struct MutableState {
     generation: u64,
 }
 
+pub(crate) struct MutableSnapshot {
+    pub(crate) config: IndexConfig,
+    pub(crate) base: Arc<VectorIndex>,
+    pub(crate) sealed: Option<Arc<VectorIndex>>,
+    pub(crate) pending: BTreeMap<u64, Vec<f32>>,
+    pub(crate) deleted: BTreeSet<u64>,
+    pub(crate) metadata: MetadataIndex,
+}
+
 impl MutableVectorIndex {
     /// Builds a mutable index and preserves supplied metadata.
     ///
@@ -105,13 +114,14 @@ impl MutableVectorIndex {
         }
     }
 
-    /// Loads an immutable snapshot and opens an empty mutable delta.
+    /// Loads a complete mutable bundle. Legacy immutable vector snapshots are
+    /// accepted with empty metadata and deltas.
     ///
     /// # Errors
     ///
     /// Returns typed snapshot or storage errors.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SearchError> {
-        Ok(Self::from_index(VectorIndex::load(path)?))
+        crate::bundle::load_mutable(path.as_ref())
     }
 
     #[must_use]
@@ -596,18 +606,44 @@ impl MutableVectorIndex {
         Err(SearchError::MutationConflict)
     }
 
-    /// Compacts and saves a complete immutable snapshot.
+    /// Atomically saves base and sealed graphs, staged vectors, tombstones,
+    /// and metadata without forcing compaction.
     ///
     /// # Errors
     ///
     /// Returns a compaction or storage error.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), SearchError> {
-        self.compact()?;
+        crate::bundle::save_mutable(self, path.as_ref())
+    }
+
+    pub(crate) fn snapshot(&self) -> MutableSnapshot {
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.base.save(path)
+        MutableSnapshot {
+            config: self.config.clone(),
+            base: Arc::clone(&state.base),
+            sealed: state.sealed.clone(),
+            pending: state.pending.clone(),
+            deleted: state.deleted.clone(),
+            metadata: state.metadata.clone(),
+        }
+    }
+
+    pub(crate) fn from_snapshot(snapshot: MutableSnapshot) -> Self {
+        Self {
+            config: snapshot.config,
+            state: RwLock::new(MutableState {
+                base: snapshot.base,
+                sealed: snapshot.sealed,
+                pending: snapshot.pending,
+                deleted: snapshot.deleted,
+                metadata: snapshot.metadata,
+                generation: 0,
+            }),
+            distance_kernel: DistanceKernel::detect(),
+        }
     }
 
     fn search_where<F>(

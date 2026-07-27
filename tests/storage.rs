@@ -173,3 +173,29 @@ fn mapped_snapshot_preserves_metric_and_traversal_filtering() {
     assert!(filtered.iter().all(|hit| hit.key >= 30));
     std::fs::remove_file(path).expect("snapshot should be removable");
 }
+
+#[test]
+fn buffer_and_stream_serialization_preserve_complete_graphs() {
+    let vectors = [
+        (10, [1.0, 0.0, 0.0]),
+        (20, [0.9, 0.1, 0.0]),
+        (30, [0.0, 1.0, 0.0]),
+    ];
+    let borrowed = vectors
+        .iter()
+        .map(|(key, vector)| (*key, vector.as_slice()))
+        .collect::<Vec<_>>();
+    let index = VectorIndex::build(IndexConfig::new(3), &borrowed).expect("index should build");
+    let bytes = index.to_bytes().expect("buffer should serialize");
+    let restored = VectorIndex::from_bytes(&bytes).expect("buffer should restore");
+    let expected = index.search(&[1.0, 0.0, 0.0], 3).unwrap();
+    assert_eq!(restored.search(&[1.0, 0.0, 0.0], 3).unwrap(), expected);
+
+    let mut stream = std::io::Cursor::new(Vec::new());
+    index
+        .write_to(&mut stream)
+        .expect("stream should serialize");
+    stream.set_position(0);
+    let streamed = VectorIndex::read_from(&mut stream).expect("stream should restore");
+    assert_eq!(streamed.search(&[1.0, 0.0, 0.0], 3).unwrap(), expected);
+}

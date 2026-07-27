@@ -1,8 +1,10 @@
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use weavatrix_search_vector::{
     DistributedConfig, DistributedIndex, EmbeddingIndex, EmbeddingProvider, IndexConfig, KnnGraph,
-    Metadata, MetadataFilter, MetadataValue, MutableVectorIndex, MutationOutcome,
-    ScalarQuantizedIndex, SearchShard, VectorIndex, VectorRecord,
+    Metadata, MetadataFilter, MetadataValue, MultiVectorIndex, MultiVectorKey, MultiVectorRef,
+    MutableVectorIndex, MutationOutcome, QuantizationKind, QuantizedIndex, ScalarQuantizedIndex,
+    SearchShard, VectorIndex, VectorRecord,
 };
 
 fn config(dimensions: usize) -> IndexConfig {
@@ -18,6 +20,17 @@ fn metadata(group: &str, rank: u64) -> Metadata {
     metadata.insert("group", MetadataValue::Text(group.to_owned()));
     metadata.insert("rank", MetadataValue::U64(rank));
     metadata
+}
+
+fn bundle_path() -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should follow Unix epoch")
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "weavatrix-vector-bundle-test-{}-{nonce}.wvxb",
+        std::process::id()
+    ))
 }
 
 #[test]
@@ -171,6 +184,55 @@ fn mutable_batches_rename_and_sealed_delta_avoid_base_compaction() {
 }
 
 #[test]
+fn mutable_bundle_roundtrip_preserves_metadata_tombstones_and_both_deltas() {
+    let path = bundle_path();
+    let records = vec![
+        VectorRecord {
+            key: 10,
+            vector: vec![1.0, 0.0],
+            metadata: metadata("base", 1),
+        },
+        VectorRecord {
+            key: 20,
+            vector: vec![0.0, 1.0],
+            metadata: metadata("base", 2),
+        },
+    ];
+    let index = MutableVectorIndex::build(config(2), &records).expect("mutable index should build");
+    index
+        .insert(30, &[0.9, 0.1], metadata("sealed", 3))
+        .expect("sealed record should insert");
+    index.seal_delta().expect("delta should seal");
+    index
+        .insert(40, &[0.8, 0.2], metadata("staged", 4))
+        .expect("staged record should insert");
+    assert!(index.delete(20));
+    index.save(&path).expect("complete bundle should save");
+
+    let loaded = MutableVectorIndex::load(&path).expect("complete bundle should load");
+    assert_eq!(loaded.len(), 3);
+    assert_eq!(loaded.sealed_len(), 1);
+    assert_eq!(loaded.staged_len(), 1);
+    assert_eq!(
+        loaded
+            .search(&[1.0, 0.0], 4)
+            .expect("loaded bundle should search")
+            .iter()
+            .map(|hit| hit.key)
+            .collect::<Vec<_>>(),
+        vec![10, 30, 40]
+    );
+    assert_eq!(
+        loaded
+            .metadata(40)
+            .and_then(|value| value.get("group").cloned()),
+        Some(MetadataValue::Text("staged".to_owned()))
+    );
+    assert!(loaded.metadata(20).is_none());
+    std::fs::remove_file(path).expect("bundle should be removable");
+}
+
+#[test]
 fn scalar_quantization_reduces_storage_and_supports_exact_reranking() {
     let vectors = [(1, [1.0, 0.0]), (2, [0.9, 0.1]), (3, [0.0, 1.0])];
     let borrowed = vectors
@@ -197,6 +259,110 @@ fn scalar_quantization_reduces_storage_and_supports_exact_reranking() {
         owned
             .search_exact(&[1.0, 0.0], 2)
             .expect("exact query should succeed")
+    );
+}
+
+#[test]
+fn compact_quantization_formats_search_and_rerank_without_runtime_dependencies() {
+    let vectors = [
+        (1, [1.0, 0.0, 0.0]),
+        (2, [0.9, 0.1, 0.0]),
+        (3, [0.0, 1.0, 0.0]),
+        (4, [-1.0, 0.0, 0.0]),
+    ];
+    let borrowed = vectors
+        .iter()
+        .map(|(key, vector)| (*key, vector.as_slice()))
+        .collect::<Vec<_>>();
+    let oracle = VectorIndex::build(config(3), &borrowed).expect("f32 oracle should build");
+    for kind in [
+        QuantizationKind::BFloat16,
+        QuantizationKind::Float16,
+        QuantizationKind::Float8E4M3,
+        QuantizationKind::Int8,
+        QuantizationKind::Binary,
+    ] {
+        let compact =
+            QuantizedIndex::build(config(3), kind, &borrowed).expect("compact index should build");
+        assert_eq!(compact.kind(), kind);
+        assert_eq!(
+            compact
+                .search(&[1.0, 0.0, 0.0], 2)
+                .expect("compact query should succeed")
+                .iter()
+                .map(|hit| hit.key)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            compact
+                .search_rerank(&oracle, &[1.0, 0.0, 0.0], 2, 4)
+                .expect("f32 rerank should succeed"),
+            oracle
+                .search_exact(&[1.0, 0.0, 0.0], 2)
+                .expect("oracle query should succeed")
+        );
+    }
+
+    let mut l2_config = config(3);
+    l2_config.metric = weavatrix_search_vector::DistanceMetric::SquaredEuclidean;
+    let compact = QuantizedIndex::build(l2_config, QuantizationKind::Float16, &borrowed)
+        .expect("floating compact L2 index should build");
+    assert_eq!(compact.search(&[0.8, 0.2, 0.0], 2).unwrap()[0].key, 2);
+}
+
+#[test]
+fn multi_vector_index_preserves_vector_ids_and_can_collapse_by_key() {
+    let first = [1.0, 0.0];
+    let alternate = [0.95, 0.05];
+    let second = [0.0, 1.0];
+    let vectors = [
+        MultiVectorRef {
+            key: 10,
+            vector_id: 1,
+            vector: &first,
+        },
+        MultiVectorRef {
+            key: 10,
+            vector_id: 2,
+            vector: &alternate,
+        },
+        MultiVectorRef {
+            key: 20,
+            vector_id: 1,
+            vector: &second,
+        },
+    ];
+    let index = MultiVectorIndex::build(config(2), &vectors).expect("multi index should build");
+    let hits = index.search(&first, 3).expect("multi query should succeed");
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.key, hit.vector_id))
+            .collect::<Vec<_>>(),
+        vec![(10, 1), (10, 2), (20, 1)]
+    );
+    assert_eq!(
+        index
+            .search_unique_keys(&first, 2)
+            .expect("unique-key query should succeed")
+            .iter()
+            .map(|hit| hit.key)
+            .collect::<Vec<_>>(),
+        vec![10, 20]
+    );
+    assert_eq!(
+        index
+            .search_filtered(&first, 2, |identity| {
+                identity
+                    == (MultiVectorKey {
+                        key: 10,
+                        vector_id: 2,
+                    })
+            })
+            .expect("identity filter should succeed")
+            .first()
+            .map(|hit| hit.vector_id),
+        Some(2)
     );
 }
 

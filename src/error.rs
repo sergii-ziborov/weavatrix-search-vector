@@ -29,6 +29,8 @@ pub enum SearchError {
     },
     /// More than one stored vector used the same caller-provided key.
     DuplicateKey(u64),
+    /// More than one vector used the same key and per-key vector identifier.
+    DuplicateVectorId { key: u64, vector_id: u64 },
     /// Index sizes or degree arithmetic exceeded supported capacity.
     CapacityOverflow,
     /// A fallible reservation for index or query storage failed.
@@ -107,6 +109,9 @@ impl fmt::Display for SearchError {
             }
             Self::ZeroVector { vector: None } => formatter.write_str("query has zero magnitude"),
             Self::DuplicateKey(key) => write!(formatter, "duplicate vector key {key}"),
+            Self::DuplicateVectorId { key, vector_id } => {
+                write!(formatter, "duplicate vector id {vector_id} for key {key}")
+            }
             Self::CapacityOverflow => formatter.write_str("index capacity arithmetic overflowed"),
             Self::AllocationFailed => formatter.write_str("index allocation failed"),
             Self::WorkerPanic => formatter.write_str("a bounded vector-search worker panicked"),

@@ -166,6 +166,11 @@ impl MetadataIndex {
     }
 
     #[must_use]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (u64, &Metadata)> {
+        self.records.iter().map(|(key, metadata)| (*key, metadata))
+    }
+
+    #[must_use]
     pub fn matches(&self, key: u64, filter: &MetadataFilter) -> bool {
         self.records
             .get(&key)

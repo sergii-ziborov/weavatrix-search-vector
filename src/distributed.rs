@@ -1,6 +1,6 @@
 use crate::{
-    MappedVectorIndex, MutableVectorIndex, ScalarQuantizedIndex, SearchError, SearchHit,
-    VectorIndex,
+    MappedVectorIndex, MutableVectorIndex, QuantizedIndex, ScalarQuantizedIndex, SearchError,
+    SearchHit, VectorIndex,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -41,6 +41,16 @@ impl SearchShard for MappedVectorIndex {
 }
 
 impl SearchShard for ScalarQuantizedIndex {
+    fn dimensions(&self) -> usize {
+        self.dimensions()
+    }
+
+    fn search_shard(&self, query: &[f32], count: usize) -> Result<Vec<SearchHit>, SearchError> {
+        self.search(query, count)
+    }
+}
+
+impl SearchShard for QuantizedIndex {
     fn dimensions(&self) -> usize {
         self.dimensions()
     }
