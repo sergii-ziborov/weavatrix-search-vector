@@ -1,5 +1,10 @@
 # Competitive vector benchmark: 2026-07-27
 
+> Historical 0.1 core benchmark. The former filtering, persistence, mutation,
+> metric, quantization, and recall-policy gaps are addressed in 0.3. See the
+> [0.3 scale benchmark](competitive-benchmark-0.3.0-2026-07-27.md) for current
+> capabilities and quality-gated 50k results.
+
 ## Verdict
 
 `weavatrix-search-vector` is the fastest measured engine at the common

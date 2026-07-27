@@ -7,9 +7,10 @@
 
 `weavatrix-search-vector` is a first-party vector-candidate engine for
 Weavatrix and other Rust applications. It provides deterministic hybrid HNSW
-plus multi-probe `SimHash`, exact and scalar-int8 search, versioned persistence,
-read-only memory mapping, mutable overlays, metadata filters, embedding
-adapters, KNN graph construction, and bounded shard coordination.
+plus configurable multi-probe `SimHash`, exact and compact search, cosine/dot/L2
+metrics, versioned persistence, read-only memory mapping, sealed mutation
+deltas, traversal-time metadata filters, multi-vector keys, embedding adapters,
+KNN graph construction, and bounded shard coordination.
 
 The public API is safe Rust, requires Rust 1.88, and has no runtime
 dependencies, native libraries, helper processes, or external vector engines.
@@ -27,7 +28,7 @@ Or add the crate directly to `Cargo.toml`:
 
 ```toml
 [dependencies]
-weavatrix-search-vector = "0.2"
+weavatrix-search-vector = "0.3"
 ```
 
 ## Boundary
@@ -37,14 +38,22 @@ Vector Search owns:
 - vector and query validation;
 - deterministic HNSW construction;
 - uncertainty-driven `SimHash` candidate recovery;
+- per-query graph-expansion and routing-recovery policy;
 - approximate and exact top-K candidate search;
+- cosine, inner-product, and squared-Euclidean distance;
 - stable equal-distance ordering by caller-provided `u64` key;
 - bounded batch workers;
 - versioned snapshots with payload checksums;
 - owned and zero-copy read-only snapshot loading;
-- incremental upsert/delete overlays with deterministic compaction;
-- composable metadata predicates with exact filtered fallback;
-- scalar-int8 candidates with optional exact f32 reranking;
+- staged and sealed insert/upsert/delete/rename deltas with explicit
+  deterministic compaction;
+- composable metadata predicates applied inside graph traversal, with optional
+  exact fallback;
+- BF16, F16, F8-E4M3, I8, and binary candidates with optional exact f32
+  reranking;
+- multiple vectors per caller key with stable per-vector identifiers;
+- atomic bundles containing f32 graphs, mutation state, metadata, and an
+  optional quantized representation;
 - model-neutral embedding provider integration;
 - directed KNN candidate graph construction;
 - transport-neutral bounded shard fan-out and stable merging;
@@ -58,7 +67,7 @@ relationship policy.
 ## Example
 
 ```rust
-use weavatrix_search_vector::{IndexConfig, VectorIndex};
+use weavatrix_search_vector::{IndexConfig, SearchPolicy, VectorIndex};
 
 let first = [1.0, 0.0, 0.0];
 let second = [0.9, 0.1, 0.0];
@@ -66,7 +75,11 @@ let third = [0.0, 1.0, 0.0];
 let vectors = [(10, first.as_slice()), (20, second.as_slice()), (30, third.as_slice())];
 
 let index = VectorIndex::build(IndexConfig::new(3), &vectors)?;
-let hits = index.search(&[1.0, 0.0, 0.0], 2)?;
+let hits = index.search_with_policy(
+    &[1.0, 0.0, 0.0],
+    2,
+    SearchPolicy::high_recall(12),
+)?;
 
 assert_eq!(hits[0].key, 10);
 assert_eq!(hits[1].key, 20);
@@ -76,13 +89,15 @@ assert_eq!(hits[1].key, 20);
 `VectorIndex::search_batch` preserves query order and reuses one visited set
 and heap set per bounded standard-library worker. `VectorIndex::search_exact`
 and `ExactIndex` provide deterministic ground truth for recall tests.
+`SearchPolicy` independently controls graph expansion and routing recovery, so
+raising `efSearch` is no longer the only recall lever.
 
 ## Persistence and live updates
 
 ```rust,no_run
 use weavatrix_search_vector::{
-    IndexConfig, MappedVectorIndex, Metadata, MutableVectorIndex, VectorIndex,
-    VectorRecord,
+    IndexBundle, IndexConfig, MappedVectorIndex, Metadata, MutableVectorIndex,
+    QuantizationKind, QuantizedIndex, VectorIndex, VectorRecord,
 };
 
 let vector = [1.0, 0.0, 0.0];
@@ -98,7 +113,19 @@ let mutable = MutableVectorIndex::build(
 )?;
 mutable.upsert(20, &[0.9, 0.1, 0.0], Metadata::new())?;
 mutable.delete(10);
-mutable.compact()?;
+mutable.seal_delta()?;
+
+let active = [(20, [0.9, 0.1, 0.0])];
+let active = active
+    .iter()
+    .map(|(key, value)| (*key, value.as_slice()))
+    .collect::<Vec<_>>();
+let compact = QuantizedIndex::build(
+    IndexConfig::new(3),
+    QuantizationKind::Float16,
+    &active,
+)?;
+IndexBundle::new(mutable, Some(compact))?.save("complete.wvxb")?;
 # Ok::<(), weavatrix_search_vector::SearchError>(())
 ```
 
@@ -108,16 +135,21 @@ the version, ranges, graph references, finite values, and checksum before
 serving queries directly from mapped vectors and graph arrays. Structure-only
 validation is available for trusted immutable artifacts.
 
-`MutableVectorIndex` uses an exact delta and tombstones over an immutable base.
-Readers never observe a partial compaction; three conflicting optimistic
-rebuilds return a typed `MutationConflict`.
+`MutableVectorIndex` separates cheap staged writes from a sealed HNSW delta, so
+frequent writes do not force full base compaction. `IndexBundle` atomically
+persists base and sealed graphs, staged vectors, tombstones, metadata, and the
+optional quantized index under one checksum. Legacy f32 snapshots remain
+loadable.
 
 ## Extended search primitives
 
 - `MetadataIndex` and `MetadataFilter` compose equality, existence, numeric
   ranges, text prefixes, Boolean operations, and exact fallback.
-- `ScalarQuantizedIndex` stores one signed byte per component and can rerank a
-  wider candidate set against `VectorIndex`.
+- `QuantizedIndex` supports BF16, F16, F8-E4M3, I8, and packed binary
+  representations. Compact, f32, and multi-vector indexes support
+  file/buffer/stream round-trips.
+- `MultiVectorIndex` preserves `(key, vector_id)` identity and can return either
+  per-vector hits or the best hit per caller key.
 - `EmbeddingProvider` and `EmbeddingIndex` batch external local or hosted
   encoders without selecting a model or adding a runtime dependency.
 - `KnnGraph` builds deterministic directed candidate edges in compressed-row
@@ -136,9 +168,11 @@ Each HNSW replica uses:
 - bounded best-first layer search;
 - diversified outgoing links and retained reverse links;
 - doubled layer-zero outgoing degree;
-- a compact 14-bit `SimHash` table with five uncertainty-driven probes;
-- runtime-dispatched first-party cosine kernels;
-- exact cosine distances for every returned hit.
+- a compact 14-bit `SimHash` table with 5-probe low-overhead and 12-probe
+  high-recall policies, configurable up to 470 deterministic buckets;
+- runtime-dispatched first-party AVX2+FMA, AVX2, SSE2, NEON, and scalar
+  kernels;
+- exact configured-metric distances for every returned f32 HNSW hit.
 
 Independent replicas and the construction work inside each replica share the
 configured build-worker budget. The built index is immutable, `Send`, and
@@ -193,24 +227,55 @@ vectors, query sets, thread budgets, recall, and process-memory measurement.
 
 ## Competitors
 
-The five-run quality-gated comparison against `hnsw_rs 0.3.4` and
-`usearch 2.26.0` found:
+The 0.3 quality-gated scale comparison uses 50,000 deterministic clustered
+vectors x 384 dimensions, top-8, all 50,000 vectors queried, and three measured
+runs after warm-up. Every displayed policy passes a 99.9% minimum recall gate
+over the same 1,000 exact-oracle queries:
 
-| Engine | Build | All-query search | Total | Full recall@8 |
-| --- | ---: | ---: | ---: | ---: |
-| Weavatrix | **232 ms** | **91 ms** | **321 ms** | 99.9888% |
-| `hnsw_rs` | 892 ms | 927 ms | 1,819 ms | 99.9687% |
-| `usearch` | 1,971 ms | 157 ms | 2,128 ms | 99.9925% |
+| Engine | Passing policy | Build | All-query search | Total | Minimum recall@8 | Retained memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Weavatrix 0.3 | M12 / efC48 / efS12 / 12 probes | **1,792 ms** | **1,176 ms** | **2,968 ms** | 99.9750% | **90.437 MiB** |
+| `usearch 2.26.0` | M16 / efC160 / efS128 | 17,755 ms | 1,826 ms | 19,580 ms | **100.0000%** | 144.736 MiB |
+| `hnsw_rs 0.3.4` | M32 / efC256 / efS512 | 16,646 ms | 20,004 ms | 35,802 ms | 99.9875% | unavailable |
 
-Weavatrix is fastest in build, query-only, and build-plus-query on the
-reference corpus while staying above the 99.9% recall gate. At 50,000 x 384,
-Weavatrix retained 99.95% sampled recall with a 0.956-second all-query pass;
-the tested `usearch` policies were slower and did not retain a 99.9%
-three-run minimum.
+The policies are engine-specific because equal numeric HNSW parameters do not
+produce equal recall. Weavatrix uses 14 build/query workers; `hnsw_rs` uses
+14/14. `USearch` uses one build worker because its parallel builds did not pass
+the common quality gate in this corpus, and 14 query workers. These are local
+host measurements, not universal latency guarantees.
+
+The earlier 50k audit exposed a real Weavatrix ceiling: changing efSearch from
+24 through 64 left recall at 99.85%. `SearchPolicy` fixes the cause by
+separating graph expansion from routing recovery. The final efS12/12-probe
+policy reaches 99.975% and is faster than the previously observed 1.434-second
+`USearch` query row at comparable quality.
+
 See
-[`docs/competitive-benchmark-2026-07-27.md`](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/docs/competitive-benchmark-2026-07-27.md)
-for policies, three-run minimum recall, full-oracle evidence, memory caveats,
-functional gaps, and reproduction commands.
+[`docs/competitive-benchmark-0.3.0-2026-07-27.md`](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/docs/competitive-benchmark-0.3.0-2026-07-27.md)
+for commands, policies, failed quality candidates, limitations, and the
+functional matrix.
+
+## 0.3 functional expansion
+
+Version 0.3 closes the main core-Rust API gaps identified against `USearch` and
+`hnsw_rs`:
+
+- cosine, dot-product, and squared-Euclidean f32 indexes;
+- predicates applied during owned and mapped graph traversal;
+- batch insert/upsert/delete, rename, sealed HNSW delta, and explicit
+  compaction;
+- checksummed atomic bundles for graphs, mutable delta, tombstones, metadata,
+  and quantized state;
+- BF16, F16, F8-E4M3, I8, and packed binary representations;
+- multiple vectors per key with persisted `(key, vector_id)` identity;
+- file, buffer, and stream serialization;
+- per-query recall policy for owned and mapped indexes;
+- AVX2+FMA, AVX2, SSE2, NEON, and scalar runtime dispatch.
+
+AVX-512 and SVE intrinsics are not used because they are not stable under the
+crate's Rust 1.88/MSRV contract. GPU runtimes, language bindings, and
+distributed consensus remain separate integration layers rather than runtime
+dependencies of this pure-Rust core.
 
 ## 0.2 feature evidence
 

@@ -4,6 +4,30 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-07-27
+
+- Added cosine, dot-product, and squared-Euclidean exact and approximate
+  indexes.
+- Added traversal-time predicates and explicit traversal/exact-fallback
+  policies for owned and mapped indexes.
+- Added per-query `SearchPolicy` with independent graph expansion and
+  deterministic routing recovery; the 50k recall ceiling is removed without
+  rebuilding an index.
+- Added batch insert/upsert/delete, rename, sealed HNSW mutation deltas, and
+  explicit base compaction.
+- Added BF16, F16, F8-E4M3, I8, and packed binary compact indexes with exact
+  f32 reranking.
+- Added `MultiVectorIndex` with stable `(key, vector_id)` identity and
+  best-per-key search.
+- Added checksummed file, buffer, and stream serialization for f32, compact,
+  and multi-vector indexes.
+- Added `IndexBundle`, which atomically persists base and sealed graphs,
+  staged vectors, tombstones, metadata, and optional quantized state.
+- Added runtime AVX2+FMA dispatch while retaining AVX2, SSE2, NEON, and scalar
+  fallbacks under Rust 1.88.
+- Added a quality-gated 50,000 x 384 competitive benchmark against
+  `usearch 2.26.0` and `hnsw_rs 0.3.4`.
+
 ## [0.2.0] - 2026-07-27
 
 - Added versioned, checksummed persistence of normalized vectors, routing

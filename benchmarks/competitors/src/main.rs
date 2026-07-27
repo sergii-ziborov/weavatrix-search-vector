@@ -196,7 +196,7 @@ fn bench_weavatrix(settings: &Settings, corpus: &[Vec<f32>]) -> BenchResult {
     }
     let index = last_index.expect("at least one run");
     BenchResult {
-        engine: "weavatrix-search-vector-0.1.0",
+        engine: "weavatrix-search-vector-0.3.0",
         policy: format!(
             "deterministic-waves,m={},ef_build={},ef_search={},routing_probes={},replicas={}",
             settings.connectivity,
