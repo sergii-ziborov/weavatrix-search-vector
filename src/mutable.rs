@@ -1,7 +1,7 @@
 use crate::metadata::{Metadata, MetadataFilter, MetadataIndex};
 use crate::simd::DistanceKernel;
-use crate::vector::inverse_norm;
-use crate::{IndexConfig, SearchError, SearchHit, VectorIndex};
+use crate::vector::{distance, squared_norm};
+use crate::{DistanceMetric, IndexConfig, SearchError, SearchHit, VectorIndex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -47,10 +47,20 @@ pub struct MutableVectorIndex {
 #[derive(Debug)]
 struct MutableState {
     base: Arc<VectorIndex>,
+    sealed: Option<Arc<VectorIndex>>,
     pending: BTreeMap<u64, Vec<f32>>,
     deleted: BTreeSet<u64>,
     metadata: MetadataIndex,
     generation: u64,
+}
+
+pub(crate) struct MutableSnapshot {
+    pub(crate) config: IndexConfig,
+    pub(crate) base: Arc<VectorIndex>,
+    pub(crate) sealed: Option<Arc<VectorIndex>>,
+    pub(crate) pending: BTreeMap<u64, Vec<f32>>,
+    pub(crate) deleted: BTreeSet<u64>,
+    pub(crate) metadata: MetadataIndex,
 }
 
 impl MutableVectorIndex {
@@ -76,6 +86,7 @@ impl MutableVectorIndex {
             config,
             state: RwLock::new(MutableState {
                 base,
+                sealed: None,
                 pending: BTreeMap::new(),
                 deleted: BTreeSet::new(),
                 metadata,
@@ -93,6 +104,7 @@ impl MutableVectorIndex {
             config,
             state: RwLock::new(MutableState {
                 base: Arc::new(index),
+                sealed: None,
                 pending: BTreeMap::new(),
                 deleted: BTreeSet::new(),
                 metadata: MetadataIndex::new(),
@@ -102,13 +114,14 @@ impl MutableVectorIndex {
         }
     }
 
-    /// Loads an immutable snapshot and opens an empty mutable delta.
+    /// Loads a complete mutable bundle. Legacy immutable vector snapshots are
+    /// accepted with empty metadata and deltas.
     ///
     /// # Errors
     ///
     /// Returns typed snapshot or storage errors.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SearchError> {
-        Ok(Self::from_index(VectorIndex::load(path)?))
+        crate::bundle::load_mutable(path.as_ref())
     }
 
     #[must_use]
@@ -136,7 +149,32 @@ impl MutableVectorIndex {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending.len().saturating_add(state.deleted.len())
+        state
+            .sealed
+            .as_ref()
+            .map_or(0, |index| index.len())
+            .saturating_add(state.pending.len())
+            .saturating_add(state.deleted.len())
+    }
+
+    /// Number of writes still using exact delta search.
+    #[must_use]
+    pub fn staged_len(&self) -> usize {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending.len()
+    }
+
+    /// Number of live vectors in the sealed HNSW delta.
+    #[must_use]
+    pub fn sealed_len(&self) -> usize {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sealed.as_ref().map_or(0, |index| index.len())
     }
 
     #[must_use]
@@ -151,7 +189,7 @@ impl MutableVectorIndex {
     /// Returns [`SearchError::DuplicateKey`] when the live key already exists,
     /// or a typed vector validation error.
     pub fn insert(&self, key: u64, vector: &[f32], metadata: Metadata) -> Result<(), SearchError> {
-        let normalized = normalize(self.config.dimensions, vector)?;
+        let normalized = prepare_vector(self.config.dimensions, self.config.metric, vector)?;
         let mut state = self
             .state
             .write()
@@ -181,7 +219,7 @@ impl MutableVectorIndex {
         vector: &[f32],
         metadata: Metadata,
     ) -> Result<MutationOutcome, SearchError> {
-        let normalized = normalize(self.config.dimensions, vector)?;
+        let normalized = prepare_vector(self.config.dimensions, self.config.metric, vector)?;
         let mut state = self
             .state
             .write()
@@ -202,6 +240,68 @@ impl MutableVectorIndex {
         Ok(outcome)
     }
 
+    /// Atomically inserts a batch after validating every record.
+    ///
+    /// # Errors
+    ///
+    /// Returns without applying any record when the batch contains duplicate
+    /// keys, an existing live key, or an invalid vector.
+    pub fn insert_batch(&self, records: &[VectorRecord]) -> Result<(), SearchError> {
+        let prepared = prepare_records(&self.config, records)?;
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (key, _, _) in &prepared {
+            if key_exists(&state, *key) {
+                return Err(SearchError::DuplicateKey(*key));
+            }
+        }
+        for (key, vector, metadata) in prepared {
+            state.deleted.remove(&key);
+            state.pending.insert(key, vector);
+            replace_metadata(&mut state.metadata, key, metadata);
+        }
+        state.generation = state.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Atomically inserts or replaces a batch after validating every record.
+    ///
+    /// Results follow input order.
+    ///
+    /// # Errors
+    ///
+    /// Returns without applying any record when the batch contains duplicate
+    /// keys or an invalid vector.
+    pub fn upsert_batch(
+        &self,
+        records: &[VectorRecord],
+    ) -> Result<Vec<MutationOutcome>, SearchError> {
+        let prepared = prepare_records(&self.config, records)?;
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outcomes = prepared
+            .iter()
+            .map(|(key, _, _)| {
+                if key_exists(&state, *key) {
+                    MutationOutcome::Updated
+                } else {
+                    MutationOutcome::Inserted
+                }
+            })
+            .collect::<Vec<_>>();
+        for (key, vector, metadata) in prepared {
+            state.deleted.remove(&key);
+            state.pending.insert(key, vector);
+            replace_metadata(&mut state.metadata, key, metadata);
+        }
+        state.generation = state.generation.wrapping_add(1);
+        Ok(outcomes)
+    }
+
     /// Tombstones a live key. Returns whether a vector was removed.
     pub fn delete(&self, key: u64) -> bool {
         let mut state = self
@@ -212,12 +312,91 @@ impl MutableVectorIndex {
             return false;
         }
         state.pending.remove(&key);
-        if state.base.vector(key).is_some() {
+        if state.base.vector(key).is_some()
+            || state
+                .sealed
+                .as_ref()
+                .is_some_and(|index| index.vector(key).is_some())
+        {
             state.deleted.insert(key);
         }
         state.metadata.remove(key);
         state.generation = state.generation.wrapping_add(1);
         true
+    }
+
+    /// Tombstones every live key in `keys` and returns the number removed.
+    pub fn delete_batch(&self, keys: &[u64]) -> usize {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed = 0;
+        for key in keys {
+            if !key_exists(&state, *key) {
+                continue;
+            }
+            state.pending.remove(key);
+            if state.base.vector(*key).is_some()
+                || state
+                    .sealed
+                    .as_ref()
+                    .is_some_and(|index| index.vector(*key).is_some())
+            {
+                state.deleted.insert(*key);
+            }
+            state.metadata.remove(*key);
+            removed += 1;
+        }
+        if removed != 0 {
+            state.generation = state.generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// Renames one live vector key without rebuilding either graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::DuplicateKey`] when `to` is already live.
+    pub fn rename(&self, from: u64, to: u64) -> Result<bool, SearchError> {
+        if from == to {
+            let state = self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return Ok(key_exists(&state, from));
+        }
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !key_exists(&state, from) {
+            return Ok(false);
+        }
+        if key_exists(&state, to) {
+            return Err(SearchError::DuplicateKey(to));
+        }
+        let vector = current_vector(&state, from)
+            .ok_or(SearchError::MissingKey(from))?
+            .to_vec();
+        let metadata = state.metadata.remove(from);
+        state.pending.remove(&from);
+        if state.base.vector(from).is_some()
+            || state
+                .sealed
+                .as_ref()
+                .is_some_and(|index| index.vector(from).is_some())
+        {
+            state.deleted.insert(from);
+        }
+        state.deleted.remove(&to);
+        state.pending.insert(to, vector);
+        if let Some(metadata) = metadata {
+            state.metadata.insert(to, metadata);
+        }
+        state.generation = state.generation.wrapping_add(1);
+        Ok(true)
     }
 
     /// Replaces metadata without changing the vector.
@@ -281,6 +460,77 @@ impl MutableVectorIndex {
         })
     }
 
+    /// Rebuilds only the mutable delta into its own HNSW graph.
+    ///
+    /// This bounds exact staged scanning without rebuilding the immutable
+    /// base. Concurrent mutations are retried and never lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build error or [`SearchError::MutationConflict`] after three
+    /// conflicting attempts.
+    pub fn seal_delta(&self) -> Result<(), SearchError> {
+        for _ in 0..3 {
+            let (generation, sealed, pending, deleted) = {
+                let state = self
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    state.generation,
+                    state.sealed.clone(),
+                    state.pending.clone(),
+                    state.deleted.clone(),
+                )
+            };
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(
+                    sealed
+                        .as_ref()
+                        .map_or(0, |index| index.len())
+                        .saturating_add(pending.len()),
+                )
+                .map_err(|_| SearchError::AllocationFailed)?;
+            if let Some(index) = sealed {
+                for key in index.keys() {
+                    if deleted.contains(&key) || pending.contains_key(&key) {
+                        continue;
+                    }
+                    owned.push((
+                        key,
+                        index
+                            .vector(key)
+                            .ok_or(SearchError::MissingKey(key))?
+                            .to_vec(),
+                    ));
+                }
+            }
+            owned.extend(pending.iter().map(|(key, vector)| (*key, vector.clone())));
+            owned.sort_unstable_by_key(|record| record.0);
+            let borrowed = owned
+                .iter()
+                .map(|(key, vector)| (*key, vector.as_slice()))
+                .collect::<Vec<_>>();
+            let rebuilt = Arc::new(VectorIndex::build(self.config.clone(), &borrowed)?);
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.generation != generation {
+                continue;
+            }
+            state.sealed = Some(rebuilt);
+            state.pending.clear();
+            state.generation = state.generation.wrapping_add(1);
+            return Ok(());
+        }
+        Err(SearchError::MutationConflict)
+    }
+
     /// Deterministically rebuilds the immutable base. Concurrent mutations are
     /// detected and retried without losing updates.
     ///
@@ -290,7 +540,7 @@ impl MutableVectorIndex {
     /// conflicting rebuilds.
     pub fn compact(&self) -> Result<(), SearchError> {
         for _ in 0..3 {
-            let (generation, base, pending, deleted) = {
+            let (generation, base, sealed, pending, deleted) = {
                 let state = self
                     .state
                     .read()
@@ -298,6 +548,7 @@ impl MutableVectorIndex {
                 (
                     state.generation,
                     Arc::clone(&state.base),
+                    state.sealed.clone(),
                     state.pending.clone(),
                     state.deleted.clone(),
                 )
@@ -307,15 +558,30 @@ impl MutableVectorIndex {
                 .try_reserve_exact(
                     base.len()
                         .saturating_sub(deleted.len())
+                        .saturating_add(sealed.as_ref().map_or(0, |index| index.len()))
                         .saturating_add(pending.len()),
                 )
                 .map_err(|_| SearchError::AllocationFailed)?;
             for key in base.keys() {
-                if deleted.contains(&key) || pending.contains_key(&key) {
+                if deleted.contains(&key)
+                    || pending.contains_key(&key)
+                    || sealed
+                        .as_ref()
+                        .is_some_and(|index| index.vector(key).is_some())
+                {
                     continue;
                 }
                 let vector = base.vector(key).ok_or(SearchError::MissingKey(key))?;
                 owned.push((key, vector.to_vec()));
+            }
+            if let Some(index) = sealed {
+                for key in index.keys() {
+                    if deleted.contains(&key) || pending.contains_key(&key) {
+                        continue;
+                    }
+                    let vector = index.vector(key).ok_or(SearchError::MissingKey(key))?;
+                    owned.push((key, vector.to_vec()));
+                }
             }
             owned.extend(pending.iter().map(|(key, vector)| (*key, vector.clone())));
             owned.sort_unstable_by_key(|record| record.0);
@@ -332,6 +598,7 @@ impl MutableVectorIndex {
                 continue;
             }
             state.base = rebuilt;
+            state.sealed = None;
             state.pending.clear();
             state.deleted.clear();
             return Ok(());
@@ -339,18 +606,44 @@ impl MutableVectorIndex {
         Err(SearchError::MutationConflict)
     }
 
-    /// Compacts and saves a complete immutable snapshot.
+    /// Atomically saves base and sealed graphs, staged vectors, tombstones,
+    /// and metadata without forcing compaction.
     ///
     /// # Errors
     ///
     /// Returns a compaction or storage error.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), SearchError> {
-        self.compact()?;
+        crate::bundle::save_mutable(self, path.as_ref())
+    }
+
+    pub(crate) fn snapshot(&self) -> MutableSnapshot {
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.base.save(path)
+        MutableSnapshot {
+            config: self.config.clone(),
+            base: Arc::clone(&state.base),
+            sealed: state.sealed.clone(),
+            pending: state.pending.clone(),
+            deleted: state.deleted.clone(),
+            metadata: state.metadata.clone(),
+        }
+    }
+
+    pub(crate) fn from_snapshot(snapshot: MutableSnapshot) -> Self {
+        Self {
+            config: snapshot.config,
+            state: RwLock::new(MutableState {
+                base: snapshot.base,
+                sealed: snapshot.sealed,
+                pending: snapshot.pending,
+                deleted: snapshot.deleted,
+                metadata: snapshot.metadata,
+                generation: 0,
+            }),
+            distance_kernel: DistanceKernel::detect(),
+        }
     }
 
     fn search_where<F>(
@@ -386,15 +679,32 @@ impl MutableVectorIndex {
                 vector: None,
             });
         }
-        let query_inverse_norm = inverse_norm(query, None)?;
+        let query_squared_norm = squared_norm(query, None)?;
+        if self.config.metric == DistanceMetric::Cosine && query_squared_norm == 0.0 {
+            return Err(SearchError::ZeroVector { vector: None });
+        }
         let live_count = current_len(state);
         let limit = count.min(live_count);
         if limit == 0 {
             return Ok(Vec::new());
         }
         let mut hits = state.base.search_filtered(query, limit, |key| {
-            !state.deleted.contains(&key) && !state.pending.contains_key(&key) && accepts(key)
+            !state.deleted.contains(&key)
+                && !state.pending.contains_key(&key)
+                && state
+                    .sealed
+                    .as_ref()
+                    .is_none_or(|index| index.vector(key).is_none())
+                && accepts(key)
         })?;
+        if let Some(sealed) = &state.sealed {
+            let mut sealed_hits = sealed.search_filtered(query, limit, |key| {
+                !state.deleted.contains(&key) && !state.pending.contains_key(&key) && accepts(key)
+            })?;
+            hits.try_reserve(sealed_hits.len())
+                .map_err(|_| SearchError::AllocationFailed)?;
+            hits.append(&mut sealed_hits);
+        }
         hits.try_reserve(state.pending.len())
             .map_err(|_| SearchError::AllocationFailed)?;
         hits.extend(
@@ -402,13 +712,23 @@ impl MutableVectorIndex {
                 .pending
                 .iter()
                 .filter(|(key, _)| accepts(**key))
-                .map(|(key, vector)| SearchHit {
-                    key: *key,
-                    distance: self.distance_kernel.cosine_distance(
-                        vector,
-                        query,
-                        query_inverse_norm,
-                    ),
+                .map(|(key, vector)| {
+                    let vector_squared_norm = if self.config.metric == DistanceMetric::Cosine {
+                        1.0
+                    } else {
+                        squared_norm(vector, None).expect("validated pending vector")
+                    };
+                    SearchHit {
+                        key: *key,
+                        distance: distance(
+                            self.distance_kernel,
+                            self.config.metric,
+                            vector,
+                            vector_squared_norm,
+                            query,
+                            query_squared_norm,
+                        ),
+                    }
                 }),
         );
         hits.sort_unstable_by(|left, right| {
@@ -422,7 +742,11 @@ impl MutableVectorIndex {
     }
 }
 
-fn normalize(dimensions: usize, vector: &[f32]) -> Result<Vec<f32>, SearchError> {
+fn prepare_vector(
+    dimensions: usize,
+    metric: DistanceMetric,
+    vector: &[f32],
+) -> Result<Vec<f32>, SearchError> {
     if vector.len() != dimensions {
         return Err(SearchError::DimensionMismatch {
             expected: dimensions,
@@ -430,31 +754,81 @@ fn normalize(dimensions: usize, vector: &[f32]) -> Result<Vec<f32>, SearchError>
             vector: Some(0),
         });
     }
-    let inverse = inverse_norm(vector, Some(0))?;
-    let mut normalized = Vec::new();
-    normalized
+    let squared = squared_norm(vector, Some(0))?;
+    if metric == DistanceMetric::Cosine && squared == 0.0 {
+        return Err(SearchError::ZeroVector { vector: Some(0) });
+    }
+    let mut prepared = Vec::new();
+    prepared
         .try_reserve_exact(dimensions)
         .map_err(|_| SearchError::AllocationFailed)?;
-    normalized.extend(vector.iter().map(|value| value * inverse));
-    Ok(normalized)
+    if metric == DistanceMetric::Cosine {
+        let inverse = squared.sqrt().recip();
+        prepared.extend(vector.iter().map(|value| value * inverse));
+    } else {
+        prepared.extend_from_slice(vector);
+    }
+    Ok(prepared)
+}
+
+fn prepare_records(
+    config: &IndexConfig,
+    records: &[VectorRecord],
+) -> Result<Vec<(u64, Vec<f32>, Metadata)>, SearchError> {
+    let mut keys = BTreeSet::new();
+    let mut prepared = Vec::new();
+    prepared
+        .try_reserve_exact(records.len())
+        .map_err(|_| SearchError::AllocationFailed)?;
+    for record in records {
+        if !keys.insert(record.key) {
+            return Err(SearchError::DuplicateKey(record.key));
+        }
+        prepared.push((
+            record.key,
+            prepare_vector(config.dimensions, config.metric, &record.vector)?,
+            record.metadata.clone(),
+        ));
+    }
+    Ok(prepared)
+}
+
+fn replace_metadata(metadata: &mut MetadataIndex, key: u64, value: Metadata) {
+    if value.is_empty() {
+        metadata.remove(key);
+    } else {
+        metadata.insert(key, value);
+    }
+}
+
+fn current_vector(state: &MutableState, key: u64) -> Option<&[f32]> {
+    if state.deleted.contains(&key) {
+        return None;
+    }
+    state
+        .pending
+        .get(&key)
+        .map(Vec::as_slice)
+        .or_else(|| state.sealed.as_ref().and_then(|index| index.vector(key)))
+        .or_else(|| state.base.vector(key))
 }
 
 fn key_exists(state: &MutableState, key: u64) -> bool {
     state.pending.contains_key(&key)
-        || (!state.deleted.contains(&key) && state.base.vector(key).is_some())
+        || (!state.deleted.contains(&key)
+            && (state
+                .sealed
+                .as_ref()
+                .is_some_and(|index| index.vector(key).is_some())
+                || state.base.vector(key).is_some()))
 }
 
 fn current_len(state: &MutableState) -> usize {
-    let retained_base = state
-        .base
-        .len()
-        .saturating_sub(state.deleted.len())
-        .saturating_sub(
-            state
-                .pending
-                .keys()
-                .filter(|key| state.base.vector(**key).is_some())
-                .count(),
-        );
-    retained_base.saturating_add(state.pending.len())
+    let mut keys = BTreeSet::new();
+    keys.extend(state.base.keys().filter(|key| !state.deleted.contains(key)));
+    if let Some(sealed) = &state.sealed {
+        keys.extend(sealed.keys().filter(|key| !state.deleted.contains(key)));
+    }
+    keys.extend(state.pending.keys().copied());
+    keys.len()
 }

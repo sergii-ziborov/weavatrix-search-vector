@@ -1,7 +1,10 @@
 #![allow(clippy::cast_precision_loss)]
 
 use std::sync::Arc;
-use weavatrix_search_vector::{ExactIndex, IndexConfig, SearchError, VectorIndex};
+use weavatrix_search_vector::{
+    DistanceMetric, ExactIndex, FilterSearchPolicy, IndexConfig, SearchError, SearchPolicy,
+    VectorIndex,
+};
 
 fn borrowed<'a>(owned: &'a [Vec<f32>], keys: &[u64]) -> Vec<(u64, &'a [f32])> {
     keys.iter()
@@ -23,6 +26,77 @@ fn exact_oracle_orders_equal_distances_by_key() {
     );
     assert!(hits[0].distance.abs() < f32::EPSILON);
     assert!((hits[2].distance - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn exact_and_hnsw_support_dot_and_squared_euclidean_metrics() {
+    let vectors = [
+        (10, [1.0, 0.0]),
+        (20, [2.0, 0.0]),
+        (30, [1.0, 1.0]),
+        (40, [0.0, 0.0]),
+    ];
+    let borrowed = vectors
+        .iter()
+        .map(|(key, vector)| (*key, vector.as_slice()))
+        .collect::<Vec<_>>();
+
+    let mut dot_config = IndexConfig::new(2);
+    dot_config.metric = DistanceMetric::Dot;
+    dot_config.expansion_query = 16;
+    let dot = VectorIndex::build(dot_config.clone(), &borrowed).unwrap();
+    let dot_exact = ExactIndex::build(dot_config, &borrowed).unwrap();
+    assert_eq!(
+        dot.search_exact(&[1.0, 0.0], 4).unwrap(),
+        dot_exact.search(&[1.0, 0.0], 4).unwrap()
+    );
+    assert_eq!(
+        dot.search(&[1.0, 0.0], 4)
+            .unwrap()
+            .iter()
+            .map(|hit| hit.key)
+            .collect::<Vec<_>>(),
+        vec![20, 10, 30, 40]
+    );
+
+    let mut l2_config = IndexConfig::new(2);
+    l2_config.metric = DistanceMetric::SquaredEuclidean;
+    l2_config.expansion_query = 16;
+    let l2 = VectorIndex::build(l2_config.clone(), &borrowed).unwrap();
+    let l2_exact = ExactIndex::build(l2_config, &borrowed).unwrap();
+    assert_eq!(
+        l2.search_exact(&[0.9, 0.1], 4).unwrap(),
+        l2_exact.search(&[0.9, 0.1], 4).unwrap()
+    );
+    assert_eq!(
+        l2.search(&[0.9, 0.1], 4)
+            .unwrap()
+            .iter()
+            .map(|hit| hit.key)
+            .collect::<Vec<_>>(),
+        vec![10, 30, 40, 20]
+    );
+}
+
+#[test]
+fn traversal_filter_never_returns_rejected_keys() {
+    let owned = (0..512)
+        .map(|index| vec![index as f32 + 1.0, (index % 13) as f32 + 0.5])
+        .collect::<Vec<_>>();
+    let keys = (1..=512).collect::<Vec<_>>();
+    let borrowed = borrowed(&owned, &keys);
+    let index = VectorIndex::build(IndexConfig::new(2), &borrowed).unwrap();
+    let accepts = |key: u64| key.is_multiple_of(17);
+
+    let traversal = index
+        .search_filtered_with_policy(&owned[0], 8, accepts, FilterSearchPolicy::Traversal)
+        .unwrap();
+    assert!(!traversal.is_empty());
+    assert!(traversal.iter().all(|hit| accepts(hit.key)));
+
+    let complete = index.search_filtered(&owned[0], 8, accepts).unwrap();
+    let exact = index.search_exact_filtered(&owned[0], 8, accepts).unwrap();
+    assert_eq!(complete, exact);
 }
 
 #[test]
@@ -247,4 +321,49 @@ fn default_hybrid_policy_recovers_cluster_boundaries() {
         .sum::<usize>();
     let recall = retained as f64 / (queries.len() * 8) as f64;
     assert!(recall >= 0.999, "hybrid recall@8={recall:.6}");
+}
+
+#[test]
+fn per_query_policy_controls_graph_and_routing_recovery() {
+    let owned = (0..512)
+        .map(|index| {
+            (0..32)
+                .map(|dimension| ((index * 17 + dimension * 31) as f32).sin())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let keys = (0..owned.len()).map(|key| key as u64).collect::<Vec<_>>();
+    let borrowed = borrowed(&owned, &keys);
+    let index = VectorIndex::build(IndexConfig::new(32), &borrowed).unwrap();
+    let queries = owned.iter().take(32).map(Vec::as_slice).collect::<Vec<_>>();
+    let default = index.search_batch(&queries, 8).unwrap();
+    let explicit = index
+        .search_batch_with_policy(
+            &queries,
+            8,
+            SearchPolicy::new(index.config().expansion_query),
+        )
+        .unwrap();
+    assert_eq!(default, explicit);
+
+    let high_recall = index
+        .search_with_policy(queries[0], 8, SearchPolicy::high_recall(32))
+        .unwrap();
+    assert_eq!(high_recall.len(), 8);
+    assert_eq!(
+        index
+            .search_with_policy(queries[0], 8, SearchPolicy::new(0))
+            .unwrap_err(),
+        SearchError::InvalidConfig("search policy expansion must be greater than zero")
+    );
+    assert_eq!(
+        index
+            .search_with_policy(
+                queries[0],
+                8,
+                SearchPolicy::new(32).with_routing_probes(SearchPolicy::MAX_ROUTING_PROBES + 1),
+            )
+            .unwrap_err(),
+        SearchError::InvalidConfig("search policy routing_probes must be between 1 and 470")
+    );
 }

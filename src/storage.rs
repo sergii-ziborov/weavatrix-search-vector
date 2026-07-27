@@ -1,15 +1,17 @@
 use crate::config::{DistanceMetric, IndexConfig};
-use crate::hnsw::{Graph, NodeLinks, RoutingIndex, VectorIndex};
+use crate::hnsw::{FilterSearchPolicy, Graph, NodeLinks, RoutingIndex, SearchPolicy, VectorIndex};
 use crate::mmap::Mapping;
 use crate::parallel;
 use crate::simd::DistanceKernel;
-use crate::vector::{Candidate, ROUTING_BITS, ROUTING_PROBES, VectorStore, inverse_norm};
+use crate::vector::{
+    Candidate, RoutingCandidate, VectorStore, distance, routing_probes_from_signs, squared_norm,
+};
 use crate::{SearchError, SearchHit};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::fs::OpenOptions;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,6 +42,15 @@ pub struct MappedVectorIndex {
     distance_kernel: DistanceKernel,
 }
 
+/// Header-only snapshot description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotMetadata {
+    pub format_version: u32,
+    pub vector_count: usize,
+    pub serialized_bytes: usize,
+    pub config: IndexConfig,
+}
+
 impl VectorIndex {
     /// Persists normalized vectors, routing data, and every HNSW replica.
     ///
@@ -61,6 +72,82 @@ impl VectorIndex {
     /// error.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SearchError> {
         MappedVectorIndex::open(path)?.to_owned()
+    }
+
+    /// Serializes the canonical snapshot into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed storage, allocation, or capacity error.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, SearchError> {
+        let mut cursor = Cursor::new(Vec::new());
+        write_snapshot_stream(self, &mut cursor)?;
+        Ok(cursor.into_inner())
+    }
+
+    /// Restores an owned index directly from a canonical snapshot buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed version, integrity, allocation, or config error.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SearchError> {
+        decode_snapshot(bytes)
+    }
+
+    /// Writes a canonical snapshot to a seekable stream.
+    ///
+    /// The caller should provide an empty or truncated stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed stream, allocation, or capacity error.
+    pub fn write_to<W: Write + Seek>(&self, writer: &mut W) -> Result<(), SearchError> {
+        write_snapshot_stream(self, writer)
+    }
+
+    /// Reads a complete canonical snapshot from a stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed stream, version, integrity, allocation, or config
+    /// error.
+    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self, SearchError> {
+        let mut bytes = Vec::new();
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|error| SearchError::storage("read snapshot stream", &error))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Reads snapshot metadata without decoding vectors or graphs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed storage, version, or header error.
+    pub fn read_metadata(path: impl AsRef<Path>) -> Result<SnapshotMetadata, SearchError> {
+        let mut file = std::fs::File::open(path)
+            .map_err(|error| SearchError::storage("open snapshot metadata", &error))?;
+        let mut header = [0_u8; HEADER_LEN];
+        file.read_exact(&mut header)
+            .map_err(|error| SearchError::storage("read snapshot metadata", &error))?;
+        SnapshotMetadata::from_bytes(&header)
+    }
+}
+
+impl SnapshotMetadata {
+    /// Parses the fixed snapshot header from a full or header-only buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed version or structural error.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SearchError> {
+        let header = Header::parse(bytes)?;
+        Ok(Self {
+            format_version: FORMAT_VERSION,
+            vector_count: header.count,
+            serialized_bytes: header.file_len,
+            config: header.config,
+        })
     }
 }
 
@@ -154,12 +241,44 @@ impl MappedVectorIndex {
     ///
     /// Returns a typed error for an invalid query or scratch allocation.
     pub fn search(&self, query: &[f32], count: usize) -> Result<Vec<SearchHit>, SearchError> {
+        self.search_with_policy(
+            query,
+            count,
+            SearchPolicy::new(self.header.config.expansion_query),
+        )
+    }
+
+    /// Returns approximate top-K hits with a per-query recall policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for an invalid policy, query, or scratch
+    /// allocation.
+    pub fn search_with_policy(
+        &self,
+        query: &[f32],
+        count: usize,
+        policy: SearchPolicy,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        self.search_where(query, count, policy.validate()?, &|_| true)
+    }
+
+    fn search_where<F>(
+        &self,
+        query: &[f32],
+        count: usize,
+        policy: SearchPolicy,
+        accepts: &F,
+    ) -> Result<Vec<SearchHit>, SearchError>
+    where
+        F: Fn(u64) -> bool,
+    {
         let inverse_norm = self.query_inverse_norm(query)?;
         let limit = count.min(self.len());
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let expansion = self.header.config.expansion_query.max(limit);
+        let expansion = policy.expansion.max(limit);
         let mut scratch = MappedScratch::new(self.len())?;
         let mut merged = Vec::new();
         merged
@@ -173,21 +292,34 @@ impl MappedVectorIndex {
                 expansion,
                 &mut scratch,
                 &mut merged,
+                accepts,
             );
         }
-        let probes = self.routing_probes(query);
+        routing_probes_from_signs(
+            query,
+            self.routing_signs(),
+            policy.routing_probes,
+            &mut scratch.routing_probes,
+            &mut scratch.routing_probe_heap,
+        )?;
         let codes = self.routing_codes();
         let nodes = self.routing_nodes();
-        for code in probes {
+        for code in scratch.routing_probes.iter().copied() {
             let start = codes.partition_point(|entry| *entry < code);
             let end = codes.partition_point(|entry| *entry <= code);
             merged
                 .try_reserve(end.saturating_sub(start))
                 .map_err(|_| SearchError::AllocationFailed)?;
-            merged.extend(nodes[start..end].iter().copied().map(|node| {
-                let index = node as usize;
-                Candidate::new(self.distance_query(index, query, inverse_norm), index)
-            }));
+            merged.extend(
+                nodes[start..end]
+                    .iter()
+                    .copied()
+                    .map(|node| node as usize)
+                    .filter(|index| accepts(self.key_slice()[*index]))
+                    .map(|index| {
+                        Candidate::new(self.distance_query(index, query, inverse_norm), index)
+                    }),
+            );
         }
         merged.sort_unstable();
         let mut hits = Vec::new();
@@ -280,19 +412,36 @@ impl MappedVectorIndex {
     where
         F: Fn(u64) -> bool,
     {
+        self.search_filtered_with_policy(query, count, filter, FilterSearchPolicy::ExactFallback)
+    }
+
+    /// Searches a mapped graph with the predicate applied during traversal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed query or allocation error.
+    pub fn search_filtered_with_policy<F>(
+        &self,
+        query: &[f32],
+        count: usize,
+        filter: F,
+        policy: FilterSearchPolicy,
+    ) -> Result<Vec<SearchHit>, SearchError>
+    where
+        F: Fn(u64) -> bool,
+    {
         let requested = count.min(self.len());
         if requested == 0 {
             self.query_inverse_norm(query)?;
             return Ok(Vec::new());
         }
-        let candidate_count = requested
-            .saturating_mul(8)
-            .max(self.header.config.expansion_query.saturating_mul(2))
-            .min(self.len());
-        let mut hits = self.search(query, candidate_count)?;
-        hits.retain(|hit| filter(hit.key));
-        hits.truncate(requested);
-        if hits.len() == requested {
+        let hits = self.search_where(
+            query,
+            requested,
+            SearchPolicy::new(self.header.config.expansion_query),
+            &filter,
+        )?;
+        if hits.len() == requested || policy == FilterSearchPolicy::Traversal {
             return Ok(hits);
         }
         self.search_exact_filtered(query, requested, filter)
@@ -308,8 +457,27 @@ impl MappedVectorIndex {
         queries: &[&[f32]],
         count: usize,
     ) -> Result<Vec<Vec<SearchHit>>, SearchError> {
+        self.search_batch_with_policy(
+            queries,
+            count,
+            SearchPolicy::new(self.header.config.expansion_query),
+        )
+    }
+
+    /// Searches mapped queries with a shared per-query recall policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first query error in input order or a worker-panic error.
+    pub fn search_batch_with_policy(
+        &self,
+        queries: &[&[f32]],
+        count: usize,
+        policy: SearchPolicy,
+    ) -> Result<Vec<Vec<SearchHit>>, SearchError> {
+        let policy = policy.validate()?;
         parallel::search_batch(queries, self.header.config.query_threads, |query| {
-            self.search(query, count)
+            self.search_with_policy(query, count, policy)
         })
     }
 
@@ -320,9 +488,13 @@ impl MappedVectorIndex {
     /// Returns an allocation, integrity, or config error.
     pub fn to_owned(&self) -> Result<VectorIndex, SearchError> {
         let keys = self.key_slice().to_vec();
-        let normalized = self.vector_slice().to_vec();
-        let vectors =
-            VectorStore::from_normalized(self.header.config.dimensions, keys, normalized)?;
+        let values = self.vector_slice().to_vec();
+        let vectors = VectorStore::from_values(
+            self.header.config.dimensions,
+            self.header.config.metric,
+            keys,
+            values,
+        )?;
         let mut graphs = Vec::new();
         graphs
             .try_reserve_exact(self.graphs.len())
@@ -403,44 +575,30 @@ impl MappedVectorIndex {
                 vector: None,
             });
         }
-        inverse_norm(query, None)
+        let norm = squared_norm(query, None)?;
+        if self.header.config.metric == DistanceMetric::Cosine && norm == 0.0 {
+            return Err(SearchError::ZeroVector { vector: None });
+        }
+        Ok(norm)
     }
 
-    fn distance_query(&self, index: usize, query: &[f32], query_inverse_norm: f32) -> f32 {
-        self.distance_kernel
-            .cosine_distance(self.vector_at(index), query, query_inverse_norm)
-    }
-
-    fn routing_probes(&self, query: &[f32]) -> [u16; ROUTING_PROBES] {
-        let mut sums = [0.0_f32; ROUTING_BITS];
-        for (value, signs) in query.iter().copied().zip(self.routing_signs()) {
-            for (plane, sum) in sums.iter_mut().enumerate() {
-                if signs & (1_u16 << plane) == 0 {
-                    *sum += value;
-                } else {
-                    *sum -= value;
-                }
-            }
-        }
-        let code = sums.iter().enumerate().fold(0_u16, |code, (plane, sum)| {
-            if *sum >= 0.0 {
-                code | (1_u16 << plane)
-            } else {
-                code
-            }
-        });
-        let mut planes = std::array::from_fn::<_, ROUTING_BITS, _>(|plane| plane);
-        planes.sort_unstable_by(|left, right| {
-            sums[*left]
-                .abs()
-                .total_cmp(&sums[*right].abs())
-                .then_with(|| left.cmp(right))
-        });
-        let mut probes = [code; ROUTING_PROBES];
-        for (probe, plane) in probes[1..].iter_mut().zip(planes) {
-            *probe = code ^ (1_u16 << plane);
-        }
-        probes
+    fn distance_query(&self, index: usize, query: &[f32], query_squared_norm: f32) -> f32 {
+        let vector = self.vector_at(index);
+        let vector_squared_norm = if self.header.config.metric == DistanceMetric::Cosine {
+            1.0
+        } else {
+            // Snapshot v1 has no norm section, so non-cosine norms are
+            // reconstructed while querying a mapped index.
+            squared_norm(vector, Some(index)).expect("validated mapped vector")
+        };
+        distance(
+            self.distance_kernel,
+            self.header.config.metric,
+            vector,
+            vector_squared_norm,
+            query,
+            query_squared_norm,
+        )
     }
 
     fn routing_signs(&self) -> impl Iterator<Item = u16> + '_ {
@@ -492,7 +650,8 @@ impl MappedGraph {
         &self.neighbors(mapping)[start..end]
     }
 
-    fn search_into(
+    #[allow(clippy::too_many_arguments)]
+    fn search_into<F>(
         &self,
         index: &MappedVectorIndex,
         query: &[f32],
@@ -500,14 +659,26 @@ impl MappedGraph {
         expansion: usize,
         scratch: &mut MappedScratch,
         output: &mut Vec<Candidate>,
-    ) {
+        accepts: &F,
+    ) where
+        F: Fn(u64) -> bool,
+    {
         let Some(mut entry) = self.entry else {
             return;
         };
         for level in (1..=self.max_level).rev() {
             entry = self.greedy(index, query, inverse_norm, entry, level);
         }
-        self.explore_layer(index, query, inverse_norm, entry, expansion, 0, scratch);
+        self.explore_layer(
+            index,
+            query,
+            inverse_norm,
+            entry,
+            expansion,
+            0,
+            scratch,
+            accepts,
+        );
         output.extend(scratch.results.iter().copied());
     }
 
@@ -542,7 +713,7 @@ impl MappedGraph {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn explore_layer(
+    fn explore_layer<F>(
         &self,
         index: &MappedVectorIndex,
         query: &[f32],
@@ -551,12 +722,17 @@ impl MappedGraph {
         expansion: usize,
         level: usize,
         scratch: &mut MappedScratch,
-    ) {
+        accepts: &F,
+    ) where
+        F: Fn(u64) -> bool,
+    {
         scratch.begin();
         let first = Candidate::new(index.distance_query(entry, query, inverse_norm), entry);
         scratch.mark(entry);
         scratch.candidates.push(Reverse(first));
-        scratch.results.push(first);
+        if accepts(index.key_slice()[entry]) {
+            scratch.results.push(first);
+        }
         while let Some(Reverse(current)) = scratch.candidates.pop() {
             if scratch.results.len() >= expansion
                 && scratch.results.peek().is_some_and(|worst| current > *worst)
@@ -579,9 +755,11 @@ impl MappedGraph {
                         .is_some_and(|worst| candidate < *worst)
                 {
                     scratch.candidates.push(Reverse(candidate));
-                    scratch.results.push(candidate);
-                    if scratch.results.len() > expansion {
-                        scratch.results.pop();
+                    if accepts(index.key_slice()[neighbor]) {
+                        scratch.results.push(candidate);
+                        if scratch.results.len() > expansion {
+                            scratch.results.pop();
+                        }
                     }
                 }
             }
@@ -595,6 +773,8 @@ struct MappedScratch {
     generation: u32,
     candidates: BinaryHeap<Reverse<Candidate>>,
     results: BinaryHeap<Candidate>,
+    routing_probes: Vec<u16>,
+    routing_probe_heap: BinaryHeap<Reverse<RoutingCandidate>>,
 }
 
 impl MappedScratch {
@@ -609,6 +789,8 @@ impl MappedScratch {
             generation: 0,
             candidates: BinaryHeap::new(),
             results: BinaryHeap::new(),
+            routing_probes: Vec::new(),
+            routing_probe_heap: BinaryHeap::new(),
         })
     }
 
@@ -661,6 +843,8 @@ impl Header {
         }
         let metric = match read_u64(bytes, 48)? {
             0 => DistanceMetric::Cosine,
+            1 => DistanceMetric::Dot,
+            2 => DistanceMetric::SquaredEuclidean,
             _ => return Err(SearchError::CorruptSnapshot("unknown distance metric")),
         };
         let config = IndexConfig {
@@ -701,7 +885,15 @@ impl Header {
         put_u64(&mut bytes, 24, to_u64(self.file_len)?);
         put_u64(&mut bytes, 32, to_u64(self.config.dimensions)?);
         put_u64(&mut bytes, 40, to_u64(self.count)?);
-        put_u64(&mut bytes, 48, 0);
+        put_u64(
+            &mut bytes,
+            48,
+            match self.config.metric {
+                DistanceMetric::Cosine => 0,
+                DistanceMetric::Dot => 1,
+                DistanceMetric::SquaredEuclidean => 2,
+            },
+        );
         put_u64(&mut bytes, 56, to_u64(self.config.connectivity)?);
         put_u64(&mut bytes, 64, to_u64(self.config.expansion_build)?);
         put_u64(&mut bytes, 72, to_u64(self.config.expansion_query)?);
@@ -720,7 +912,6 @@ impl Header {
 
 #[allow(clippy::similar_names)]
 fn write_snapshot(index: &VectorIndex, target: &Path) -> Result<(), SearchError> {
-    let mut header = layout(index)?;
     let temporary = temporary_path(target, "tmp")?;
     let result = (|| {
         let mut file = OpenOptions::new()
@@ -728,98 +919,120 @@ fn write_snapshot(index: &VectorIndex, target: &Path) -> Result<(), SearchError>
             .create_new(true)
             .open(&temporary)
             .map_err(|error| SearchError::storage("create snapshot", &error))?;
-        file.write_all(&header.encode()?)
-            .map_err(|error| SearchError::storage("write header", &error))?;
-        let checksum = {
-            let mut writer = PayloadWriter::new(&mut file);
-            writer.pad_to(header.keys_offset)?;
-            writer.write_u64s(index.vectors().keys())?;
-            writer.pad_to(header.vectors_offset)?;
-            writer.write_f32s(index.vectors().normalized())?;
-            writer.pad_to(header.routing_codes_offset)?;
-            let routing_codes = index
-                .routing()
-                .entries
-                .iter()
-                .map(|entry| entry.0)
-                .collect::<Vec<_>>();
-            writer.write_u16s(&routing_codes)?;
-            writer.pad_to(header.routing_nodes_offset)?;
-            let routing_nodes = index
-                .routing()
-                .entries
-                .iter()
-                .map(|entry| entry.1)
-                .collect::<Vec<_>>();
-            writer.write_u32s(&routing_nodes)?;
-            writer.pad_to(header.graphs_offset)?;
-            for graph in index.graphs() {
-                let total_layers = graph
-                    .nodes
-                    .iter()
-                    .try_fold(0_usize, |total, node| total.checked_add(node.layers.len()))
-                    .ok_or(SearchError::CapacityOverflow)?;
-                let neighbor_count = graph
-                    .nodes
-                    .iter()
-                    .try_fold(0_usize, |total, node| {
-                        node.layers
-                            .iter()
-                            .try_fold(total, |sum, layer| sum.checked_add(layer.len()))
-                    })
-                    .ok_or(SearchError::CapacityOverflow)?;
-                writer.write_u64s(&[
-                    graph.entry.map_or(NONE_ENTRY, |entry| entry as u64),
-                    graph.max_level as u64,
-                    index.len() as u64,
-                    total_layers as u64,
-                    neighbor_count as u64,
-                ])?;
-                let mut layer_total = 0_u64;
-                writer.write_u64s(&[0])?;
-                for node in &graph.nodes {
-                    layer_total = layer_total
-                        .checked_add(node.layers.len() as u64)
-                        .ok_or(SearchError::CapacityOverflow)?;
-                    writer.write_u64s(&[layer_total])?;
-                }
-                let mut neighbor_total = 0_u64;
-                writer.write_u64s(&[0])?;
-                for node in &graph.nodes {
-                    for layer in &node.layers {
-                        neighbor_total = neighbor_total
-                            .checked_add(layer.len() as u64)
-                            .ok_or(SearchError::CapacityOverflow)?;
-                        writer.write_u64s(&[neighbor_total])?;
-                    }
-                }
-                for node in &graph.nodes {
-                    for layer in &node.layers {
-                        writer.write_u32s(layer)?;
-                    }
-                }
-                writer.pad_to(align8(writer.position)?)?;
-            }
-            if writer.position != header.file_len {
-                return Err(SearchError::CorruptSnapshot(
-                    "calculated and written snapshot lengths differ",
-                ));
-            }
-            writer.hash
-        };
-        header.checksum = checksum;
-        file.seek(SeekFrom::Start(16))
-            .map_err(|error| SearchError::storage("seek checksum", &error))?;
-        file.write_all(&checksum.to_le_bytes())
-            .map_err(|error| SearchError::storage("write checksum", &error))?;
+        write_snapshot_stream(index, &mut file)?;
         file.sync_all()
             .map_err(|error| SearchError::storage("flush snapshot", &error))?;
+        drop(file);
         replace_snapshot(&temporary, target)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+fn write_snapshot_stream<W: Write + Seek>(
+    index: &VectorIndex,
+    stream: &mut W,
+) -> Result<(), SearchError> {
+    let mut header = layout(index)?;
+    stream
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| SearchError::storage("seek snapshot stream", &error))?;
+    stream
+        .write_all(&header.encode()?)
+        .map_err(|error| SearchError::storage("write header", &error))?;
+    let checksum = {
+        let mut writer = PayloadWriter::new(stream);
+        writer.pad_to(header.keys_offset)?;
+        writer.write_u64s(index.vectors().keys())?;
+        writer.pad_to(header.vectors_offset)?;
+        writer.write_f32s(index.vectors().values())?;
+        writer.pad_to(header.routing_codes_offset)?;
+        let routing_codes = index
+            .routing()
+            .entries
+            .iter()
+            .map(|entry| entry.0)
+            .collect::<Vec<_>>();
+        writer.write_u16s(&routing_codes)?;
+        writer.pad_to(header.routing_nodes_offset)?;
+        let routing_nodes = index
+            .routing()
+            .entries
+            .iter()
+            .map(|entry| entry.1)
+            .collect::<Vec<_>>();
+        writer.write_u32s(&routing_nodes)?;
+        writer.pad_to(header.graphs_offset)?;
+        for graph in index.graphs() {
+            let total_layers = graph
+                .nodes
+                .iter()
+                .try_fold(0_usize, |total, node| total.checked_add(node.layers.len()))
+                .ok_or(SearchError::CapacityOverflow)?;
+            let neighbor_count = graph
+                .nodes
+                .iter()
+                .try_fold(0_usize, |total, node| {
+                    node.layers
+                        .iter()
+                        .try_fold(total, |sum, layer| sum.checked_add(layer.len()))
+                })
+                .ok_or(SearchError::CapacityOverflow)?;
+            writer.write_u64s(&[
+                graph.entry.map_or(NONE_ENTRY, |entry| entry as u64),
+                graph.max_level as u64,
+                index.len() as u64,
+                total_layers as u64,
+                neighbor_count as u64,
+            ])?;
+            let mut layer_total = 0_u64;
+            writer.write_u64s(&[0])?;
+            for node in &graph.nodes {
+                layer_total = layer_total
+                    .checked_add(node.layers.len() as u64)
+                    .ok_or(SearchError::CapacityOverflow)?;
+                writer.write_u64s(&[layer_total])?;
+            }
+            let mut neighbor_total = 0_u64;
+            writer.write_u64s(&[0])?;
+            for node in &graph.nodes {
+                for layer in &node.layers {
+                    neighbor_total = neighbor_total
+                        .checked_add(layer.len() as u64)
+                        .ok_or(SearchError::CapacityOverflow)?;
+                    writer.write_u64s(&[neighbor_total])?;
+                }
+            }
+            for node in &graph.nodes {
+                for layer in &node.layers {
+                    writer.write_u32s(layer)?;
+                }
+            }
+            writer.pad_to(align8(writer.position)?)?;
+        }
+        if writer.position != header.file_len {
+            return Err(SearchError::CorruptSnapshot(
+                "calculated and written snapshot lengths differ",
+            ));
+        }
+        writer.hash
+    };
+    header.checksum = checksum;
+    stream
+        .seek(SeekFrom::Start(16))
+        .map_err(|error| SearchError::storage("seek checksum", &error))?;
+    stream
+        .write_all(&checksum.to_le_bytes())
+        .map_err(|error| SearchError::storage("write checksum", &error))?;
+    stream
+        .seek(SeekFrom::Start(to_u64(header.file_len)?))
+        .map_err(|error| SearchError::storage("finish snapshot stream", &error))?;
+    stream
+        .flush()
+        .map_err(|error| SearchError::storage("flush snapshot stream", &error))
 }
 
 fn layout(index: &VectorIndex) -> Result<Header, SearchError> {
@@ -880,6 +1093,251 @@ fn layout(index: &VectorIndex) -> Result<Header, SearchError> {
         routing_nodes_offset,
         graphs_offset,
     })
+}
+
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+fn decode_snapshot(bytes: &[u8]) -> Result<VectorIndex, SearchError> {
+    let header = Header::parse(bytes)?;
+    if header.file_len != bytes.len() {
+        return Err(SearchError::CorruptSnapshot(
+            "snapshot file length does not match",
+        ));
+    }
+    if checksum(&bytes[HEADER_LEN..]) != header.checksum {
+        return Err(SearchError::CorruptSnapshot(
+            "snapshot payload checksum does not match",
+        ));
+    }
+    let count = header.count;
+    let value_count = count
+        .checked_mul(header.config.dimensions)
+        .ok_or(SearchError::CapacityOverflow)?;
+    let expected_vectors = align8(
+        HEADER_LEN
+            .checked_add(bytes_for::<u64>(count)?)
+            .ok_or(SearchError::CapacityOverflow)?,
+    )?;
+    let expected_codes = align8(
+        expected_vectors
+            .checked_add(bytes_for::<f32>(value_count)?)
+            .ok_or(SearchError::CapacityOverflow)?,
+    )?;
+    let expected_nodes = align8(
+        expected_codes
+            .checked_add(bytes_for::<u16>(count)?)
+            .ok_or(SearchError::CapacityOverflow)?,
+    )?;
+    let expected_graphs = align8(
+        expected_nodes
+            .checked_add(bytes_for::<u32>(count)?)
+            .ok_or(SearchError::CapacityOverflow)?,
+    )?;
+    if (
+        header.keys_offset,
+        header.vectors_offset,
+        header.routing_codes_offset,
+        header.routing_nodes_offset,
+        header.graphs_offset,
+    ) != (
+        HEADER_LEN,
+        expected_vectors,
+        expected_codes,
+        expected_nodes,
+        expected_graphs,
+    ) {
+        return Err(SearchError::CorruptSnapshot(
+            "snapshot section offsets do not match canonical layout",
+        ));
+    }
+    let keys = decode_u64s(bytes, header.keys_offset, count)?;
+    let values = decode_f32s(bytes, header.vectors_offset, value_count)?;
+    let vectors =
+        VectorStore::from_values(header.config.dimensions, header.config.metric, keys, values)?;
+    let codes = decode_u16s(bytes, header.routing_codes_offset, count)?;
+    if codes.windows(2).any(|pair| pair[0] > pair[1]) {
+        return Err(SearchError::CorruptSnapshot("routing codes are not sorted"));
+    }
+    let routing_nodes = decode_u32s(bytes, header.routing_nodes_offset, count)?;
+    if routing_nodes.iter().any(|node| *node as usize >= count) {
+        return Err(SearchError::CorruptSnapshot(
+            "routing node is outside the vector range",
+        ));
+    }
+    let routing = RoutingIndex {
+        entries: codes.into_iter().zip(routing_nodes).collect(),
+    };
+    let mut cursor = header.graphs_offset;
+    let mut graphs = Vec::new();
+    graphs
+        .try_reserve_exact(header.config.replicas)
+        .map_err(|_| SearchError::AllocationFailed)?;
+    for _ in 0..header.config.replicas {
+        let entry_raw = read_u64(bytes, cursor)?;
+        let max_level = to_usize(read_u64(bytes, cursor + 8)?)?;
+        let node_count = to_usize(read_u64(bytes, cursor + 16)?)?;
+        let total_layers = to_usize(read_u64(bytes, cursor + 24)?)?;
+        let neighbor_count = to_usize(read_u64(bytes, cursor + 32)?)?;
+        if node_count != count {
+            return Err(SearchError::CorruptSnapshot(
+                "graph node count does not match vector count",
+            ));
+        }
+        cursor = cursor
+            .checked_add(GRAPH_HEADER_LEN)
+            .ok_or(SearchError::CapacityOverflow)?;
+        let node_layers = decode_u64s(bytes, cursor, count + 1)?;
+        cursor = cursor
+            .checked_add(bytes_for::<u64>(count + 1)?)
+            .ok_or(SearchError::CapacityOverflow)?;
+        let layer_neighbors = decode_u64s(bytes, cursor, total_layers + 1)?;
+        cursor = cursor
+            .checked_add(bytes_for::<u64>(total_layers + 1)?)
+            .ok_or(SearchError::CapacityOverflow)?;
+        let neighbors = decode_u32s(bytes, cursor, neighbor_count)?;
+        cursor = align8(
+            cursor
+                .checked_add(bytes_for::<u32>(neighbor_count)?)
+                .ok_or(SearchError::CapacityOverflow)?,
+        )?;
+        validate_offsets(&node_layers, total_layers, "graph node-layer")?;
+        validate_offsets(&layer_neighbors, neighbor_count, "graph layer-neighbor")?;
+        let mut nodes = Vec::new();
+        nodes
+            .try_reserve_exact(count)
+            .map_err(|_| SearchError::AllocationFailed)?;
+        for node in 0..count {
+            let layer_start = to_usize(node_layers[node])?;
+            let layer_end = to_usize(node_layers[node + 1])?;
+            let mut layers = Vec::new();
+            layers
+                .try_reserve_exact(layer_end.saturating_sub(layer_start))
+                .map_err(|_| SearchError::AllocationFailed)?;
+            for layer in layer_start..layer_end {
+                let start = to_usize(layer_neighbors[layer])?;
+                let end = to_usize(layer_neighbors[layer + 1])?;
+                layers.push(neighbors[start..end].to_vec());
+            }
+            nodes.push(NodeLinks { layers });
+        }
+        validate_owned_graph(&nodes, entry_raw, max_level, count)?;
+        graphs.push(Graph {
+            entry: if entry_raw == NONE_ENTRY {
+                None
+            } else {
+                Some(to_usize(entry_raw)?)
+            },
+            max_level,
+            nodes,
+        });
+    }
+    if cursor != bytes.len() {
+        return Err(SearchError::CorruptSnapshot(
+            "snapshot graph length does not match file",
+        ));
+    }
+    VectorIndex::from_parts(header.config, vectors, graphs, routing)
+}
+
+fn validate_offsets(
+    offsets: &[u64],
+    expected_last: usize,
+    label: &'static str,
+) -> Result<(), SearchError> {
+    if offsets.first() != Some(&0)
+        || offsets.windows(2).any(|pair| pair[0] > pair[1])
+        || offsets.last().copied() != Some(to_u64(expected_last)?)
+    {
+        return Err(SearchError::CorruptSnapshot(label));
+    }
+    Ok(())
+}
+
+fn validate_owned_graph(
+    nodes: &[NodeLinks],
+    entry_raw: u64,
+    max_level: usize,
+    count: usize,
+) -> Result<(), SearchError> {
+    if count == 0 {
+        if entry_raw != NONE_ENTRY {
+            return Err(SearchError::CorruptSnapshot(
+                "empty graph has an entry node",
+            ));
+        }
+        return Ok(());
+    }
+    let entry = to_usize(entry_raw)?;
+    if entry >= count || nodes[entry].layers.len() <= max_level {
+        return Err(SearchError::CorruptSnapshot(
+            "graph entry or max level is invalid",
+        ));
+    }
+    for node in nodes {
+        if node.layers.is_empty() {
+            return Err(SearchError::CorruptSnapshot("graph node has no layer zero"));
+        }
+        for (level, layer) in node.layers.iter().enumerate() {
+            for neighbor in layer {
+                let neighbor = *neighbor as usize;
+                if neighbor >= count || nodes[neighbor].layers.len() <= level {
+                    return Err(SearchError::CorruptSnapshot(
+                        "graph neighbor or layer reference is invalid",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_u16s(bytes: &[u8], offset: usize, count: usize) -> Result<Vec<u16>, SearchError> {
+    decode_fixed(bytes, offset, count, 2, |chunk| {
+        u16::from_le_bytes(chunk.try_into().expect("two-byte chunk"))
+    })
+}
+
+fn decode_u32s(bytes: &[u8], offset: usize, count: usize) -> Result<Vec<u32>, SearchError> {
+    decode_fixed(bytes, offset, count, 4, |chunk| {
+        u32::from_le_bytes(chunk.try_into().expect("four-byte chunk"))
+    })
+}
+
+fn decode_u64s(bytes: &[u8], offset: usize, count: usize) -> Result<Vec<u64>, SearchError> {
+    decode_fixed(bytes, offset, count, 8, |chunk| {
+        u64::from_le_bytes(chunk.try_into().expect("eight-byte chunk"))
+    })
+}
+
+fn decode_f32s(bytes: &[u8], offset: usize, count: usize) -> Result<Vec<f32>, SearchError> {
+    decode_fixed(bytes, offset, count, 4, |chunk| {
+        f32::from_bits(u32::from_le_bytes(
+            chunk.try_into().expect("four-byte f32 chunk"),
+        ))
+    })
+}
+
+fn decode_fixed<T>(
+    bytes: &[u8],
+    offset: usize,
+    count: usize,
+    width: usize,
+    decode: impl Fn(&[u8]) -> T,
+) -> Result<Vec<T>, SearchError> {
+    let length = count
+        .checked_mul(width)
+        .ok_or(SearchError::CapacityOverflow)?;
+    let end = offset
+        .checked_add(length)
+        .ok_or(SearchError::CapacityOverflow)?;
+    let source = bytes.get(offset..end).ok_or(SearchError::CorruptSnapshot(
+        "snapshot section is truncated",
+    ))?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| SearchError::AllocationFailed)?;
+    values.extend(source.chunks_exact(width).map(decode));
+    Ok(values)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1100,17 +1558,17 @@ fn validate_graph(mapping: &Mapping, graph: &MappedGraph, count: usize) -> Resul
     Ok(())
 }
 
-struct PayloadWriter<'a> {
-    file: &'a mut File,
+struct PayloadWriter<'a, W> {
+    stream: &'a mut W,
     position: usize,
     hash: u64,
     buffer: Vec<u8>,
 }
 
-impl<'a> PayloadWriter<'a> {
-    fn new(file: &'a mut File) -> Self {
+impl<'a, W: Write> PayloadWriter<'a, W> {
+    fn new(stream: &'a mut W) -> Self {
         Self {
-            file,
+            stream,
             position: HEADER_LEN,
             hash: FNV_OFFSET,
             buffer: Vec::with_capacity(64 * 1024),
@@ -1168,7 +1626,7 @@ impl<'a> PayloadWriter<'a> {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), SearchError> {
-        self.file
+        self.stream
             .write_all(bytes)
             .map_err(|error| SearchError::storage("write payload", &error))?;
         self.hash = update_checksum(self.hash, bytes);

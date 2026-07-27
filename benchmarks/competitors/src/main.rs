@@ -7,7 +7,9 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
-use weavatrix_search_vector::{ExactIndex, IndexConfig, SearchHit, VectorIndex};
+use weavatrix_search_vector::{
+    ExactIndex, IndexConfig, SearchHit, SearchPolicy, VectorIndex,
+};
 
 const HNSW_RS_VERSION: &str = "0.3.4";
 const USEARCH_VERSION: &str = "2.26.0";
@@ -73,6 +75,7 @@ struct Settings {
     connectivity: usize,
     expansion_build: usize,
     expansion_query: usize,
+    routing_probes: usize,
     replicas: usize,
 }
 
@@ -94,13 +97,14 @@ impl Settings {
             connectivity: env_usize("WV_COMP_CONNECTIVITY", 12),
             expansion_build: env_usize("WV_COMP_EXPANSION_BUILD", 48),
             expansion_query: env_usize("WV_COMP_EXPANSION_QUERY", 24),
+            routing_probes: env_usize("WV_COMP_ROUTING_PROBES", 5),
             replicas: env_usize("WV_COMP_REPLICAS", 1),
         }
     }
 
     fn header(self) -> String {
         format!(
-            "vectors={} dimensions={} top_k={} runs={} exact_queries={} build_workers={} query_workers={} connectivity={} expansion_build={} expansion_query={} replicas={}",
+            "vectors={} dimensions={} top_k={} runs={} exact_queries={} build_workers={} query_workers={} connectivity={} expansion_build={} expansion_query={} routing_probes={} replicas={}",
             self.count,
             self.dimensions,
             self.top_k,
@@ -111,6 +115,7 @@ impl Settings {
             self.connectivity,
             self.expansion_build,
             self.expansion_query,
+            self.routing_probes,
             self.replicas
         )
     }
@@ -155,9 +160,11 @@ fn bench_weavatrix(settings: &Settings, corpus: &[Vec<f32>]) -> BenchResult {
     let borrowed = borrowed(corpus);
     let queries = corpus.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let config = weavatrix_config(settings);
+    let policy = SearchPolicy::new(settings.expansion_query)
+        .with_routing_probes(settings.routing_probes);
     let warm = VectorIndex::build(config.clone(), &borrowed).expect("warm Weavatrix build");
     black_box(
-        warm.search_batch(&queries, settings.top_k)
+        warm.search_batch_with_policy(&queries, settings.top_k, policy)
             .expect("warm Weavatrix query"),
     );
     drop(warm);
@@ -175,7 +182,7 @@ fn bench_weavatrix(settings: &Settings, corpus: &[Vec<f32>]) -> BenchResult {
         build_times.push(build_started.elapsed());
         let query_started = Instant::now();
         let hits = index
-            .search_batch(&queries, settings.top_k)
+            .search_batch_with_policy(&queries, settings.top_k, policy)
             .expect("Weavatrix query");
         query_times.push(query_started.elapsed());
         total_times.push(total_started.elapsed());
@@ -189,12 +196,13 @@ fn bench_weavatrix(settings: &Settings, corpus: &[Vec<f32>]) -> BenchResult {
     }
     let index = last_index.expect("at least one run");
     BenchResult {
-        engine: "weavatrix-search-vector-0.1.0",
+        engine: "weavatrix-search-vector-0.3.0",
         policy: format!(
-            "deterministic-waves,m={},ef_build={},ef_search={},replicas={}",
+            "deterministic-waves,m={},ef_build={},ef_search={},routing_probes={},replicas={}",
             settings.connectivity,
             settings.expansion_build,
             settings.expansion_query,
+            settings.routing_probes,
             settings.replicas
         ),
         build_times,

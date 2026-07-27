@@ -3,7 +3,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use weavatrix_search_vector::{
-    IndexConfig, MappedVectorIndex, SearchError, SnapshotValidation, VectorIndex,
+    DistanceMetric, FilterSearchPolicy, IndexConfig, MappedVectorIndex, SearchError, SearchPolicy,
+    SnapshotValidation, VectorIndex,
 };
 
 fn temporary_snapshot(label: &str) -> PathBuf {
@@ -130,4 +131,80 @@ fn empty_snapshot_maps_and_materializes_without_special_cases() {
         .expect("empty mapped index should materialize");
     assert!(owned.is_empty());
     std::fs::remove_file(path).expect("snapshot should be removable");
+}
+
+#[test]
+fn mapped_snapshot_preserves_metric_and_traversal_filtering() {
+    let path = temporary_snapshot("metric-filter");
+    let vectors = [
+        (10, [0.0, 0.0]),
+        (20, [1.0, 0.0]),
+        (30, [2.0, 0.0]),
+        (40, [3.0, 0.0]),
+    ];
+    let borrowed = vectors
+        .iter()
+        .map(|(key, vector)| (*key, vector.as_slice()))
+        .collect::<Vec<_>>();
+    let mut config = IndexConfig::new(2);
+    config.metric = DistanceMetric::SquaredEuclidean;
+    config.expansion_query = 8;
+    let index = VectorIndex::build(config, &borrowed).expect("L2 index should build");
+    index.save(&path).expect("L2 snapshot should save");
+
+    let mapped = MappedVectorIndex::open(&path).expect("L2 snapshot should map");
+    assert_eq!(mapped.config().metric, DistanceMetric::SquaredEuclidean);
+    assert_eq!(
+        mapped
+            .search(&[1.1, 0.0], 4)
+            .expect("mapped L2 query should succeed"),
+        index
+            .search(&[1.1, 0.0], 4)
+            .expect("owned L2 query should succeed")
+    );
+    let policy = SearchPolicy::high_recall(8);
+    assert_eq!(
+        mapped
+            .search_with_policy(&[1.1, 0.0], 4, policy)
+            .expect("mapped policy query should succeed"),
+        index
+            .search_with_policy(&[1.1, 0.0], 4, policy)
+            .expect("owned policy query should succeed")
+    );
+    let filtered = mapped
+        .search_filtered_with_policy(
+            &[1.1, 0.0],
+            2,
+            |key| key >= 30,
+            FilterSearchPolicy::Traversal,
+        )
+        .expect("mapped traversal filter should succeed");
+    assert!(filtered.iter().all(|hit| hit.key >= 30));
+    std::fs::remove_file(path).expect("snapshot should be removable");
+}
+
+#[test]
+fn buffer_and_stream_serialization_preserve_complete_graphs() {
+    let vectors = [
+        (10, [1.0, 0.0, 0.0]),
+        (20, [0.9, 0.1, 0.0]),
+        (30, [0.0, 1.0, 0.0]),
+    ];
+    let borrowed = vectors
+        .iter()
+        .map(|(key, vector)| (*key, vector.as_slice()))
+        .collect::<Vec<_>>();
+    let index = VectorIndex::build(IndexConfig::new(3), &borrowed).expect("index should build");
+    let bytes = index.to_bytes().expect("buffer should serialize");
+    let restored = VectorIndex::from_bytes(&bytes).expect("buffer should restore");
+    let expected = index.search(&[1.0, 0.0, 0.0], 3).unwrap();
+    assert_eq!(restored.search(&[1.0, 0.0, 0.0], 3).unwrap(), expected);
+
+    let mut stream = std::io::Cursor::new(Vec::new());
+    index
+        .write_to(&mut stream)
+        .expect("stream should serialize");
+    stream.set_position(0);
+    let streamed = VectorIndex::read_from(&mut stream).expect("stream should restore");
+    assert_eq!(streamed.search(&[1.0, 0.0, 0.0], 3).unwrap(), expected);
 }

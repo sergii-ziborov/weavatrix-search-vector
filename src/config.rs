@@ -7,6 +7,10 @@ pub enum DistanceMetric {
     /// One minus cosine similarity.
     #[default]
     Cosine,
+    /// Negative inner product. Smaller values are better.
+    Dot,
+    /// Squared Euclidean distance.
+    SquaredEuclidean,
 }
 
 /// Immutable HNSW construction and query policy.
