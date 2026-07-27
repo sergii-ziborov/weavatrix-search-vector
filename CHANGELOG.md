@@ -4,6 +4,25 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-07-27
+
+- Added versioned, checksummed persistence of normalized vectors, routing
+  buckets, and complete HNSW replicas.
+- Added validated zero-copy read-only memory mapping on Windows, Linux, and
+  macOS plus owned loading without graph reconstruction.
+- Added incremental insert, upsert, deletion tombstones, metadata updates, and
+  optimistic deterministic compaction.
+- Added composable metadata equality, range, prefix, Boolean, and existence
+  filters with exact fallback for selective predicates.
+- Added scalar-int8 cosine search, bounded batch queries, retained-memory
+  evidence, and optional exact f32 reranking.
+- Added model-neutral single and batch embedding provider integration.
+- Added directed KNN candidate graph construction with approximate and exact
+  modes.
+- Added transport-neutral heterogeneous shard coordination, bounded fan-out,
+  duplicate-key resolution, and order-preserving batches.
+- Added stable key/vector accessors and filtered exact/approximate search.
+
 ## [0.1.0] - 2026-07-27
 
 - Added a dependency-free deterministic hybrid HNSW and multi-probe SimHash

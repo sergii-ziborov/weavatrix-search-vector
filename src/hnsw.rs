@@ -40,6 +40,34 @@ impl VectorIndex {
         })
     }
 
+    pub(crate) fn from_parts(
+        config: IndexConfig,
+        vectors: VectorStore,
+        graphs: Vec<Graph>,
+        routing: RoutingIndex,
+    ) -> Result<Self, SearchError> {
+        config.validate()?;
+        if graphs.len() != config.replicas {
+            return Err(SearchError::CorruptSnapshot(
+                "graph replica count does not match index config",
+            ));
+        }
+        if graphs
+            .iter()
+            .any(|graph| graph.nodes.len() != vectors.len())
+        {
+            return Err(SearchError::CorruptSnapshot(
+                "graph node count does not match vector count",
+            ));
+        }
+        Ok(Self {
+            config,
+            vectors: Arc::new(vectors),
+            graphs,
+            routing,
+        })
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.vectors.len()
@@ -58,6 +86,32 @@ impl VectorIndex {
     #[must_use]
     pub fn config(&self) -> &IndexConfig {
         &self.config
+    }
+
+    /// Iterates stable caller-provided keys in ascending order.
+    #[must_use]
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.vectors.keys().iter().copied()
+    }
+
+    /// Returns the normalized vector stored for `key`.
+    #[must_use]
+    pub fn vector(&self, key: u64) -> Option<&[f32]> {
+        self.vectors
+            .find_index(key)
+            .map(|index| self.vectors.vector(index))
+    }
+
+    pub(crate) fn vectors(&self) -> &VectorStore {
+        &self.vectors
+    }
+
+    pub(crate) fn graphs(&self) -> &[Graph] {
+        &self.graphs
+    }
+
+    pub(crate) fn routing(&self) -> &RoutingIndex {
+        &self.routing
     }
 
     /// Returns an allocation-based estimate of resident vector and graph
@@ -89,6 +143,56 @@ impl VectorIndex {
     /// Returns a typed error for an invalid query.
     pub fn search_exact(&self, query: &[f32], count: usize) -> Result<Vec<SearchHit>, SearchError> {
         self.vectors.exact(query, count)
+    }
+
+    /// Returns exact top-K results accepted by `filter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for an invalid query.
+    pub fn search_exact_filtered<F>(
+        &self,
+        query: &[f32],
+        count: usize,
+        filter: F,
+    ) -> Result<Vec<SearchHit>, SearchError>
+    where
+        F: Fn(u64) -> bool,
+    {
+        self.vectors.exact_filtered(query, count, filter)
+    }
+
+    /// Searches HNSW candidates accepted by `filter`, with an exact fallback
+    /// when selective filters do not yield enough approximate candidates.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for an invalid query or scratch allocation.
+    pub fn search_filtered<F>(
+        &self,
+        query: &[f32],
+        count: usize,
+        filter: F,
+    ) -> Result<Vec<SearchHit>, SearchError>
+    where
+        F: Fn(u64) -> bool,
+    {
+        let requested = count.min(self.len());
+        if requested == 0 {
+            self.vectors.query_inverse_norm(query)?;
+            return Ok(Vec::new());
+        }
+        let candidate_count = requested
+            .saturating_mul(8)
+            .max(self.config.expansion_query.saturating_mul(2))
+            .min(self.len());
+        let mut hits = self.search(query, candidate_count)?;
+        hits.retain(|hit| filter(hit.key));
+        hits.truncate(requested);
+        if hits.len() == requested {
+            return Ok(hits);
+        }
+        self.vectors.exact_filtered(query, requested, filter)
     }
 
     /// Searches independent queries using bounded scoped workers. Each worker
@@ -220,12 +324,12 @@ impl VectorIndex {
 }
 
 #[derive(Debug)]
-struct RoutingIndex {
-    entries: Vec<(u16, u32)>,
+pub(crate) struct RoutingIndex {
+    pub(crate) entries: Vec<(u16, u32)>,
 }
 
 impl RoutingIndex {
-    fn build(vectors: &VectorStore) -> Result<Self, SearchError> {
+    pub(crate) fn build(vectors: &VectorStore) -> Result<Self, SearchError> {
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(vectors.len())
@@ -260,15 +364,15 @@ impl RoutingIndex {
 }
 
 #[derive(Debug)]
-struct NodeLinks {
-    layers: Vec<Vec<u32>>,
+pub(crate) struct NodeLinks {
+    pub(crate) layers: Vec<Vec<u32>>,
 }
 
 #[derive(Debug)]
-struct Graph {
-    entry: Option<usize>,
-    max_level: usize,
-    nodes: Vec<NodeLinks>,
+pub(crate) struct Graph {
+    pub(crate) entry: Option<usize>,
+    pub(crate) max_level: usize,
+    pub(crate) nodes: Vec<NodeLinks>,
 }
 
 impl Graph {
@@ -725,7 +829,16 @@ fn level_for(seed: u64, replica: usize, key: u64, connectivity: usize) -> usize 
 
 fn build_graphs(vectors: &VectorStore, config: &IndexConfig) -> Result<Vec<Graph>, SearchError> {
     if vectors.is_empty() {
-        return Ok(Vec::new());
+        let mut graphs = Vec::new();
+        graphs
+            .try_reserve_exact(config.replicas)
+            .map_err(|_| SearchError::AllocationFailed)?;
+        graphs.extend((0..config.replicas).map(|_| Graph {
+            entry: None,
+            max_level: 0,
+            nodes: Vec::new(),
+        }));
+        return Ok(graphs);
     }
     let workers = config.build_threads.min(config.replicas).max(1);
     let graph_workers = (config.build_threads / workers).max(1);

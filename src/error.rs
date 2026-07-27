@@ -35,6 +35,39 @@ pub enum SearchError {
     AllocationFailed,
     /// A bounded build or query worker panicked.
     WorkerPanic,
+    /// A filesystem operation failed while reading or writing an index.
+    Storage {
+        /// Operation that failed.
+        operation: &'static str,
+        /// Portable operating-system error category.
+        kind: std::io::ErrorKind,
+    },
+    /// A persisted index failed structural or integrity validation.
+    CorruptSnapshot(&'static str),
+    /// The snapshot format is newer or older than this crate understands.
+    UnsupportedSnapshotVersion(u32),
+    /// A requested vector key was not present.
+    MissingKey(u64),
+    /// An embedding provider rejected an input or failed to produce a vector.
+    EmbeddingFailed(String),
+    /// A local or remote search shard failed.
+    ShardFailed {
+        /// Stable zero-based shard position.
+        shard: usize,
+        /// Provider-specific failure text.
+        message: String,
+    },
+    /// Mutations changed while an optimistic compaction was being built.
+    MutationConflict,
+}
+
+impl SearchError {
+    pub(crate) fn storage(operation: &'static str, error: &std::io::Error) -> Self {
+        Self::Storage {
+            operation,
+            kind: error.kind(),
+        }
+    }
 }
 
 impl fmt::Display for SearchError {
@@ -77,6 +110,31 @@ impl fmt::Display for SearchError {
             Self::CapacityOverflow => formatter.write_str("index capacity arithmetic overflowed"),
             Self::AllocationFailed => formatter.write_str("index allocation failed"),
             Self::WorkerPanic => formatter.write_str("a bounded vector-search worker panicked"),
+            Self::Storage { operation, kind } => {
+                write!(
+                    formatter,
+                    "index storage operation {operation} failed: {kind}"
+                )
+            }
+            Self::CorruptSnapshot(message) => {
+                write!(formatter, "corrupt vector-index snapshot: {message}")
+            }
+            Self::UnsupportedSnapshotVersion(version) => {
+                write!(
+                    formatter,
+                    "unsupported vector-index snapshot version {version}"
+                )
+            }
+            Self::MissingKey(key) => write!(formatter, "vector key {key} was not found"),
+            Self::EmbeddingFailed(message) => {
+                write!(formatter, "embedding provider failed: {message}")
+            }
+            Self::ShardFailed { shard, message } => {
+                write!(formatter, "vector-search shard {shard} failed: {message}")
+            }
+            Self::MutationConflict => {
+                formatter.write_str("mutable index changed repeatedly during compaction")
+            }
         }
     }
 }

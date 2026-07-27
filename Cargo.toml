@@ -1,9 +1,9 @@
 [package]
 name = "weavatrix-search-vector"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "First-party bounded vector candidate search for Weavatrix"
+description = "Persistent, mutable, bounded vector candidate search for Rust and Weavatrix"
 license = "MIT"
 authors = ["Sergii Ziborov <sergii.ziborov@gmail.com>"]
 homepage = "https://weavatrix.com"
@@ -18,6 +18,10 @@ exclude = ["benchmarks/competitors/**"]
 
 [[bench]]
 name = "vector_search"
+harness = false
+
+[[bench]]
+name = "vector_features"
 harness = false
 
 [lints.rust]
