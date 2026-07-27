@@ -3,7 +3,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use weavatrix_search_vector::{
-    IndexConfig, MappedVectorIndex, SearchError, SnapshotValidation, VectorIndex,
+    DistanceMetric, FilterSearchPolicy, IndexConfig, MappedVectorIndex, SearchError,
+    SnapshotValidation, VectorIndex,
 };
 
 fn temporary_snapshot(label: &str) -> PathBuf {
@@ -129,5 +130,46 @@ fn empty_snapshot_maps_and_materializes_without_special_cases() {
         .to_owned()
         .expect("empty mapped index should materialize");
     assert!(owned.is_empty());
+    std::fs::remove_file(path).expect("snapshot should be removable");
+}
+
+#[test]
+fn mapped_snapshot_preserves_metric_and_traversal_filtering() {
+    let path = temporary_snapshot("metric-filter");
+    let vectors = [
+        (10, [0.0, 0.0]),
+        (20, [1.0, 0.0]),
+        (30, [2.0, 0.0]),
+        (40, [3.0, 0.0]),
+    ];
+    let borrowed = vectors
+        .iter()
+        .map(|(key, vector)| (*key, vector.as_slice()))
+        .collect::<Vec<_>>();
+    let mut config = IndexConfig::new(2);
+    config.metric = DistanceMetric::SquaredEuclidean;
+    config.expansion_query = 8;
+    let index = VectorIndex::build(config, &borrowed).expect("L2 index should build");
+    index.save(&path).expect("L2 snapshot should save");
+
+    let mapped = MappedVectorIndex::open(&path).expect("L2 snapshot should map");
+    assert_eq!(mapped.config().metric, DistanceMetric::SquaredEuclidean);
+    assert_eq!(
+        mapped
+            .search(&[1.1, 0.0], 4)
+            .expect("mapped L2 query should succeed"),
+        index
+            .search(&[1.1, 0.0], 4)
+            .expect("owned L2 query should succeed")
+    );
+    let filtered = mapped
+        .search_filtered_with_policy(
+            &[1.1, 0.0],
+            2,
+            |key| key >= 30,
+            FilterSearchPolicy::Traversal,
+        )
+        .expect("mapped traversal filter should succeed");
+    assert!(filtered.iter().all(|hit| hit.key >= 30));
     std::fs::remove_file(path).expect("snapshot should be removable");
 }

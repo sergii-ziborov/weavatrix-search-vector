@@ -1,7 +1,7 @@
 use crate::metadata::{Metadata, MetadataFilter, MetadataIndex};
 use crate::simd::DistanceKernel;
-use crate::vector::inverse_norm;
-use crate::{IndexConfig, SearchError, SearchHit, VectorIndex};
+use crate::vector::{distance, squared_norm};
+use crate::{DistanceMetric, IndexConfig, SearchError, SearchHit, VectorIndex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -151,7 +151,7 @@ impl MutableVectorIndex {
     /// Returns [`SearchError::DuplicateKey`] when the live key already exists,
     /// or a typed vector validation error.
     pub fn insert(&self, key: u64, vector: &[f32], metadata: Metadata) -> Result<(), SearchError> {
-        let normalized = normalize(self.config.dimensions, vector)?;
+        let normalized = prepare_vector(self.config.dimensions, self.config.metric, vector)?;
         let mut state = self
             .state
             .write()
@@ -181,7 +181,7 @@ impl MutableVectorIndex {
         vector: &[f32],
         metadata: Metadata,
     ) -> Result<MutationOutcome, SearchError> {
-        let normalized = normalize(self.config.dimensions, vector)?;
+        let normalized = prepare_vector(self.config.dimensions, self.config.metric, vector)?;
         let mut state = self
             .state
             .write()
@@ -386,7 +386,10 @@ impl MutableVectorIndex {
                 vector: None,
             });
         }
-        let query_inverse_norm = inverse_norm(query, None)?;
+        let query_squared_norm = squared_norm(query, None)?;
+        if self.config.metric == DistanceMetric::Cosine && query_squared_norm == 0.0 {
+            return Err(SearchError::ZeroVector { vector: None });
+        }
         let live_count = current_len(state);
         let limit = count.min(live_count);
         if limit == 0 {
@@ -402,13 +405,23 @@ impl MutableVectorIndex {
                 .pending
                 .iter()
                 .filter(|(key, _)| accepts(**key))
-                .map(|(key, vector)| SearchHit {
-                    key: *key,
-                    distance: self.distance_kernel.cosine_distance(
-                        vector,
-                        query,
-                        query_inverse_norm,
-                    ),
+                .map(|(key, vector)| {
+                    let vector_squared_norm = if self.config.metric == DistanceMetric::Cosine {
+                        1.0
+                    } else {
+                        squared_norm(vector, None).expect("validated pending vector")
+                    };
+                    SearchHit {
+                        key: *key,
+                        distance: distance(
+                            self.distance_kernel,
+                            self.config.metric,
+                            vector,
+                            vector_squared_norm,
+                            query,
+                            query_squared_norm,
+                        ),
+                    }
                 }),
         );
         hits.sort_unstable_by(|left, right| {
@@ -422,7 +435,11 @@ impl MutableVectorIndex {
     }
 }
 
-fn normalize(dimensions: usize, vector: &[f32]) -> Result<Vec<f32>, SearchError> {
+fn prepare_vector(
+    dimensions: usize,
+    metric: DistanceMetric,
+    vector: &[f32],
+) -> Result<Vec<f32>, SearchError> {
     if vector.len() != dimensions {
         return Err(SearchError::DimensionMismatch {
             expected: dimensions,
@@ -430,13 +447,21 @@ fn normalize(dimensions: usize, vector: &[f32]) -> Result<Vec<f32>, SearchError>
             vector: Some(0),
         });
     }
-    let inverse = inverse_norm(vector, Some(0))?;
-    let mut normalized = Vec::new();
-    normalized
+    let squared = squared_norm(vector, Some(0))?;
+    if metric == DistanceMetric::Cosine && squared == 0.0 {
+        return Err(SearchError::ZeroVector { vector: Some(0) });
+    }
+    let mut prepared = Vec::new();
+    prepared
         .try_reserve_exact(dimensions)
         .map_err(|_| SearchError::AllocationFailed)?;
-    normalized.extend(vector.iter().map(|value| value * inverse));
-    Ok(normalized)
+    if metric == DistanceMetric::Cosine {
+        let inverse = squared.sqrt().recip();
+        prepared.extend(vector.iter().map(|value| value * inverse));
+    } else {
+        prepared.extend_from_slice(vector);
+    }
+    Ok(prepared)
 }
 
 fn key_exists(state: &MutableState, key: u64) -> bool {

@@ -30,32 +30,26 @@ impl DistanceKernel {
     }
 
     #[inline]
-    pub(crate) fn cosine_distance(
-        self,
-        normalized: &[f32],
-        other: &[f32],
-        other_inverse_norm: f32,
-    ) -> f32 {
-        debug_assert_eq!(normalized.len(), other.len());
-        let dot = match self {
-            Self::Scalar => dot_scalar(normalized, other),
+    pub(crate) fn dot(self, left: &[f32], right: &[f32]) -> f32 {
+        debug_assert_eq!(left.len(), right.len());
+        match self {
+            Self::Scalar => dot_scalar(left, right),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Self::Sse2 => {
                 // SAFETY: this variant is selected only after runtime SSE2 detection.
-                unsafe { dot_sse2(normalized, other) }
+                unsafe { dot_sse2(left, right) }
             }
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Self::Avx2 => {
                 // SAFETY: this variant is selected only after runtime AVX2 detection.
-                unsafe { dot_avx2(normalized, other) }
+                unsafe { dot_avx2(left, right) }
             }
             #[cfg(target_arch = "aarch64")]
             Self::Neon => {
                 // SAFETY: this variant is selected only after runtime NEON detection.
-                unsafe { dot_neon(normalized, other) }
+                unsafe { dot_neon(left, right) }
             }
-        };
-        (1.0 - dot * other_inverse_norm).clamp(0.0, 2.0)
+        }
     }
 }
 
@@ -201,7 +195,7 @@ mod tests {
     use super::DistanceKernel;
 
     #[test]
-    fn detected_kernel_matches_scalar_cosine() {
+    fn detected_kernel_matches_scalar_dot_product() {
         for dimensions in [1, 3, 8, 17, 96, 384] {
             let left = (0..dimensions)
                 .map(|index| ((index * 17 + 3) as f32).sin() * 0.1)
@@ -209,8 +203,8 @@ mod tests {
             let right = (0..dimensions)
                 .map(|index| ((index * 31 + 7) as f32).cos() * 0.2)
                 .collect::<Vec<_>>();
-            let scalar = DistanceKernel::Scalar.cosine_distance(&left, &right, 0.75);
-            let detected = DistanceKernel::detect().cosine_distance(&left, &right, 0.75);
+            let scalar = DistanceKernel::Scalar.dot(&left, &right);
+            let detected = DistanceKernel::detect().dot(&left, &right);
             assert!(
                 (scalar - detected).abs() <= 1.0e-5,
                 "dimensions={dimensions} scalar={scalar} detected={detected}"

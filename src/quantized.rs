@@ -1,6 +1,6 @@
 use crate::parallel;
 use crate::vector::{Candidate, inverse_norm};
-use crate::{IndexConfig, SearchError, SearchHit, VectorIndex};
+use crate::{DistanceMetric, IndexConfig, SearchError, SearchHit, VectorIndex};
 use std::collections::BinaryHeap;
 
 const SCALE: f32 = 127.0;
@@ -27,6 +27,11 @@ impl ScalarQuantizedIndex {
     /// errors.
     pub fn build(config: IndexConfig, vectors: &[(u64, &[f32])]) -> Result<Self, SearchError> {
         config.validate()?;
+        if config.metric != DistanceMetric::Cosine {
+            return Err(SearchError::InvalidConfig(
+                "scalar-int8 quantization currently requires cosine distance",
+            ));
+        }
         let elements = config
             .dimensions
             .checked_mul(vectors.len())

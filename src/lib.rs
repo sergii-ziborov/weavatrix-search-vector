@@ -25,7 +25,7 @@ pub use embedding::{EmbeddingIndex, EmbeddingProvider};
 pub use error::SearchError;
 pub use exact::ExactIndex;
 pub use graph::{KnnGraph, NeighborEdge};
-pub use hnsw::VectorIndex;
+pub use hnsw::{FilterSearchPolicy, VectorIndex};
 pub use metadata::{Metadata, MetadataFilter, MetadataIndex, MetadataValue};
 pub use mutable::{MutableVectorIndex, MutationOutcome, VectorRecord};
 pub use quantized::ScalarQuantizedIndex;
@@ -36,6 +36,8 @@ pub use storage::{MappedVectorIndex, SnapshotValidation};
 pub struct SearchHit {
     /// Stable caller-provided vector key.
     pub key: u64,
-    /// Cosine distance in the inclusive range `0.0..=2.0`.
+    /// Distance under the configured metric. Cosine is in `0.0..=2.0`,
+    /// squared Euclidean is non-negative, and dot distance is the negative
+    /// inner product.
     pub distance: f32,
 }

@@ -1,4 +1,4 @@
-use crate::{SearchError, SearchHit, simd::DistanceKernel};
+use crate::{DistanceMetric, SearchError, SearchHit, simd::DistanceKernel};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -8,14 +8,20 @@ pub(crate) const ROUTING_PROBES: usize = 5;
 #[derive(Debug)]
 pub(crate) struct VectorStore {
     dimensions: usize,
+    metric: DistanceMetric,
     keys: Vec<u64>,
-    normalized: Vec<f32>,
+    values: Vec<f32>,
+    squared_norms: Vec<f32>,
     routing_signs: Vec<u16>,
     distance_kernel: DistanceKernel,
 }
 
 impl VectorStore {
-    pub(crate) fn build(dimensions: usize, vectors: &[(u64, &[f32])]) -> Result<Self, SearchError> {
+    pub(crate) fn build(
+        dimensions: usize,
+        metric: DistanceMetric,
+        vectors: &[(u64, &[f32])],
+    ) -> Result<Self, SearchError> {
         if vectors.len() > u32::MAX as usize {
             return Err(SearchError::CapacityOverflow);
         }
@@ -33,9 +39,13 @@ impl VectorStore {
         let mut keys = Vec::new();
         keys.try_reserve_exact(vectors.len())
             .map_err(|_| SearchError::AllocationFailed)?;
-        let mut normalized = Vec::new();
-        normalized
+        let mut values = Vec::new();
+        values
             .try_reserve_exact(elements)
+            .map_err(|_| SearchError::AllocationFailed)?;
+        let mut squared_norms = Vec::new();
+        squared_norms
+            .try_reserve_exact(vectors.len())
             .map_err(|_| SearchError::AllocationFailed)?;
         let mut routing_signs = Vec::new();
         routing_signs
@@ -55,29 +65,44 @@ impl VectorStore {
                     vector: Some(source_index),
                 });
             }
-            let inverse_norm = inverse_norm(vector, Some(source_index))?;
+            let squared_norm = squared_norm(vector, Some(source_index))?;
             keys.push(key);
-            normalized.extend(vector.iter().map(|value| value * inverse_norm));
+            if metric == DistanceMetric::Cosine {
+                if squared_norm == 0.0 {
+                    return Err(SearchError::ZeroVector {
+                        vector: Some(source_index),
+                    });
+                }
+                let inverse_norm = squared_norm.sqrt().recip();
+                values.extend(vector.iter().map(|value| value * inverse_norm));
+                squared_norms.push(1.0);
+            } else {
+                values.extend_from_slice(vector);
+                squared_norms.push(squared_norm);
+            }
             debug_assert_eq!(keys.len(), sorted_index + 1);
         }
         Ok(Self {
             dimensions,
+            metric,
             keys,
-            normalized,
+            values,
+            squared_norms,
             routing_signs,
             distance_kernel: DistanceKernel::detect(),
         })
     }
 
-    pub(crate) fn from_normalized(
+    pub(crate) fn from_values(
         dimensions: usize,
+        metric: DistanceMetric,
         keys: Vec<u64>,
-        normalized: Vec<f32>,
+        values: Vec<f32>,
     ) -> Result<Self, SearchError> {
         let expected = dimensions
             .checked_mul(keys.len())
             .ok_or(SearchError::CapacityOverflow)?;
-        if normalized.len() != expected {
+        if values.len() != expected {
             return Err(SearchError::CorruptSnapshot(
                 "vector payload length does not match dimensions and key count",
             ));
@@ -87,7 +112,7 @@ impl VectorStore {
                 "vector keys are not strictly increasing",
             ));
         }
-        if normalized.iter().any(|value| !value.is_finite()) {
+        if values.iter().any(|value| !value.is_finite()) {
             return Err(SearchError::CorruptSnapshot(
                 "vector payload contains a non-finite value",
             ));
@@ -101,10 +126,25 @@ impl VectorStore {
                 splitmix64(u64::try_from(dimension).unwrap_or(u64::MAX) ^ 0xa076_1d64_78bd_642f);
             u16::try_from(mixed & u64::from(u16::MAX)).expect("masked routing signs fit u16")
         }));
+        let mut squared_norms = Vec::new();
+        squared_norms
+            .try_reserve_exact(keys.len())
+            .map_err(|_| SearchError::AllocationFailed)?;
+        for (index, vector) in values.chunks_exact(dimensions).enumerate() {
+            let norm = squared_norm(vector, Some(index))?;
+            if metric == DistanceMetric::Cosine && norm == 0.0 {
+                return Err(SearchError::CorruptSnapshot(
+                    "cosine snapshot contains a zero vector",
+                ));
+            }
+            squared_norms.push(norm);
+        }
         Ok(Self {
             dimensions,
+            metric,
             keys,
-            normalized,
+            values,
+            squared_norms,
             routing_signs,
             distance_kernel: DistanceKernel::detect(),
         })
@@ -123,7 +163,7 @@ impl VectorStore {
             .capacity()
             .saturating_mul(std::mem::size_of::<u64>())
             .saturating_add(
-                self.normalized
+                self.values
                     .capacity()
                     .saturating_mul(std::mem::size_of::<f32>()),
             )
@@ -131,6 +171,11 @@ impl VectorStore {
                 self.routing_signs
                     .capacity()
                     .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                self.squared_norms
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
             )
     }
 
@@ -142,8 +187,8 @@ impl VectorStore {
         &self.keys
     }
 
-    pub(crate) fn normalized(&self) -> &[f32] {
-        &self.normalized
+    pub(crate) fn values(&self) -> &[f32] {
+        &self.values
     }
 
     pub(crate) fn find_index(&self, key: u64) -> Option<usize> {
@@ -152,15 +197,21 @@ impl VectorStore {
 
     pub(crate) fn vector(&self, index: usize) -> &[f32] {
         let start = index * self.dimensions;
-        &self.normalized[start..start + self.dimensions]
+        &self.values[start..start + self.dimensions]
     }
 
     pub(crate) fn distance_indices(&self, left: usize, right: usize) -> f32 {
-        self.distance_kernel
-            .cosine_distance(self.vector(left), self.vector(right), 1.0)
+        distance(
+            self.distance_kernel,
+            self.metric,
+            self.vector(left),
+            self.squared_norms[left],
+            self.vector(right),
+            self.squared_norms[right],
+        )
     }
 
-    pub(crate) fn query_inverse_norm(&self, query: &[f32]) -> Result<f32, SearchError> {
+    pub(crate) fn query_squared_norm(&self, query: &[f32]) -> Result<f32, SearchError> {
         if query.len() != self.dimensions {
             return Err(SearchError::DimensionMismatch {
                 expected: self.dimensions,
@@ -168,12 +219,22 @@ impl VectorStore {
                 vector: None,
             });
         }
-        inverse_norm(query, None)
+        let norm = squared_norm(query, None)?;
+        if self.metric == DistanceMetric::Cosine && norm == 0.0 {
+            return Err(SearchError::ZeroVector { vector: None });
+        }
+        Ok(norm)
     }
 
-    pub(crate) fn distance_query(&self, index: usize, query: &[f32], inverse_norm: f32) -> f32 {
-        self.distance_kernel
-            .cosine_distance(self.vector(index), query, inverse_norm)
+    pub(crate) fn distance_query(&self, index: usize, query: &[f32], query_norm: f32) -> f32 {
+        distance(
+            self.distance_kernel,
+            self.metric,
+            self.vector(index),
+            self.squared_norms[index],
+            query,
+            query_norm,
+        )
     }
 
     pub(crate) fn routing_code(&self, vector: &[f32]) -> u16 {
@@ -242,7 +303,7 @@ impl VectorStore {
     where
         F: FnMut(u64) -> bool,
     {
-        let inverse_norm = self.query_inverse_norm(query)?;
+        let query_norm = self.query_squared_norm(query)?;
         let limit = count.min(self.len());
         if limit == 0 {
             return Ok(Vec::new());
@@ -252,7 +313,7 @@ impl VectorStore {
             if !accepts(self.key(index)) {
                 continue;
             }
-            let candidate = Candidate::new(self.distance_query(index, query, inverse_norm), index);
+            let candidate = Candidate::new(self.distance_query(index, query, query_norm), index);
             if best.len() < limit {
                 best.push(candidate);
             } else if best
@@ -276,7 +337,7 @@ impl VectorStore {
 }
 
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn inverse_norm(vector: &[f32], position: Option<usize>) -> Result<f32, SearchError> {
+pub(crate) fn squared_norm(vector: &[f32], position: Option<usize>) -> Result<f32, SearchError> {
     let mut squared = 0.0_f64;
     for (dimension, value) in vector.iter().copied().enumerate() {
         if !value.is_finite() {
@@ -287,10 +348,36 @@ pub(crate) fn inverse_norm(vector: &[f32], position: Option<usize>) -> Result<f3
         }
         squared += f64::from(value) * f64::from(value);
     }
+    Ok(squared as f32)
+}
+
+pub(crate) fn inverse_norm(vector: &[f32], position: Option<usize>) -> Result<f32, SearchError> {
+    let squared = squared_norm(vector, position)?;
     if squared == 0.0 {
         return Err(SearchError::ZeroVector { vector: position });
     }
-    Ok((1.0 / squared.sqrt()) as f32)
+    Ok(squared.sqrt().recip())
+}
+
+pub(crate) fn distance(
+    kernel: DistanceKernel,
+    metric: DistanceMetric,
+    left: &[f32],
+    left_squared_norm: f32,
+    right: &[f32],
+    right_squared_norm: f32,
+) -> f32 {
+    let dot = kernel.dot(left, right);
+    match metric {
+        DistanceMetric::Cosine => {
+            let denominator = (left_squared_norm * right_squared_norm).sqrt();
+            (1.0 - dot / denominator).clamp(0.0, 2.0)
+        }
+        DistanceMetric::Dot => -dot,
+        DistanceMetric::SquaredEuclidean => left_squared_norm
+            .mul_add(1.0, right_squared_norm - 2.0 * dot)
+            .max(0.0),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

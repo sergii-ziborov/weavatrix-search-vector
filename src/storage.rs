@@ -1,9 +1,9 @@
 use crate::config::{DistanceMetric, IndexConfig};
-use crate::hnsw::{Graph, NodeLinks, RoutingIndex, VectorIndex};
+use crate::hnsw::{FilterSearchPolicy, Graph, NodeLinks, RoutingIndex, VectorIndex};
 use crate::mmap::Mapping;
 use crate::parallel;
 use crate::simd::DistanceKernel;
-use crate::vector::{Candidate, ROUTING_BITS, ROUTING_PROBES, VectorStore, inverse_norm};
+use crate::vector::{Candidate, ROUTING_BITS, ROUTING_PROBES, VectorStore, distance, squared_norm};
 use crate::{SearchError, SearchHit};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -154,6 +154,18 @@ impl MappedVectorIndex {
     ///
     /// Returns a typed error for an invalid query or scratch allocation.
     pub fn search(&self, query: &[f32], count: usize) -> Result<Vec<SearchHit>, SearchError> {
+        self.search_where(query, count, &|_| true)
+    }
+
+    fn search_where<F>(
+        &self,
+        query: &[f32],
+        count: usize,
+        accepts: &F,
+    ) -> Result<Vec<SearchHit>, SearchError>
+    where
+        F: Fn(u64) -> bool,
+    {
         let inverse_norm = self.query_inverse_norm(query)?;
         let limit = count.min(self.len());
         if limit == 0 {
@@ -173,6 +185,7 @@ impl MappedVectorIndex {
                 expansion,
                 &mut scratch,
                 &mut merged,
+                accepts,
             );
         }
         let probes = self.routing_probes(query);
@@ -184,10 +197,16 @@ impl MappedVectorIndex {
             merged
                 .try_reserve(end.saturating_sub(start))
                 .map_err(|_| SearchError::AllocationFailed)?;
-            merged.extend(nodes[start..end].iter().copied().map(|node| {
-                let index = node as usize;
-                Candidate::new(self.distance_query(index, query, inverse_norm), index)
-            }));
+            merged.extend(
+                nodes[start..end]
+                    .iter()
+                    .copied()
+                    .map(|node| node as usize)
+                    .filter(|index| accepts(self.key_slice()[*index]))
+                    .map(|index| {
+                        Candidate::new(self.distance_query(index, query, inverse_norm), index)
+                    }),
+            );
         }
         merged.sort_unstable();
         let mut hits = Vec::new();
@@ -280,19 +299,31 @@ impl MappedVectorIndex {
     where
         F: Fn(u64) -> bool,
     {
+        self.search_filtered_with_policy(query, count, filter, FilterSearchPolicy::ExactFallback)
+    }
+
+    /// Searches a mapped graph with the predicate applied during traversal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed query or allocation error.
+    pub fn search_filtered_with_policy<F>(
+        &self,
+        query: &[f32],
+        count: usize,
+        filter: F,
+        policy: FilterSearchPolicy,
+    ) -> Result<Vec<SearchHit>, SearchError>
+    where
+        F: Fn(u64) -> bool,
+    {
         let requested = count.min(self.len());
         if requested == 0 {
             self.query_inverse_norm(query)?;
             return Ok(Vec::new());
         }
-        let candidate_count = requested
-            .saturating_mul(8)
-            .max(self.header.config.expansion_query.saturating_mul(2))
-            .min(self.len());
-        let mut hits = self.search(query, candidate_count)?;
-        hits.retain(|hit| filter(hit.key));
-        hits.truncate(requested);
-        if hits.len() == requested {
+        let hits = self.search_where(query, requested, &filter)?;
+        if hits.len() == requested || policy == FilterSearchPolicy::Traversal {
             return Ok(hits);
         }
         self.search_exact_filtered(query, requested, filter)
@@ -320,9 +351,13 @@ impl MappedVectorIndex {
     /// Returns an allocation, integrity, or config error.
     pub fn to_owned(&self) -> Result<VectorIndex, SearchError> {
         let keys = self.key_slice().to_vec();
-        let normalized = self.vector_slice().to_vec();
-        let vectors =
-            VectorStore::from_normalized(self.header.config.dimensions, keys, normalized)?;
+        let values = self.vector_slice().to_vec();
+        let vectors = VectorStore::from_values(
+            self.header.config.dimensions,
+            self.header.config.metric,
+            keys,
+            values,
+        )?;
         let mut graphs = Vec::new();
         graphs
             .try_reserve_exact(self.graphs.len())
@@ -403,12 +438,30 @@ impl MappedVectorIndex {
                 vector: None,
             });
         }
-        inverse_norm(query, None)
+        let norm = squared_norm(query, None)?;
+        if self.header.config.metric == DistanceMetric::Cosine && norm == 0.0 {
+            return Err(SearchError::ZeroVector { vector: None });
+        }
+        Ok(norm)
     }
 
-    fn distance_query(&self, index: usize, query: &[f32], query_inverse_norm: f32) -> f32 {
-        self.distance_kernel
-            .cosine_distance(self.vector_at(index), query, query_inverse_norm)
+    fn distance_query(&self, index: usize, query: &[f32], query_squared_norm: f32) -> f32 {
+        let vector = self.vector_at(index);
+        let vector_squared_norm = if self.header.config.metric == DistanceMetric::Cosine {
+            1.0
+        } else {
+            // Snapshot v1 has no norm section, so non-cosine norms are
+            // reconstructed while querying a mapped index.
+            squared_norm(vector, Some(index)).expect("validated mapped vector")
+        };
+        distance(
+            self.distance_kernel,
+            self.header.config.metric,
+            vector,
+            vector_squared_norm,
+            query,
+            query_squared_norm,
+        )
     }
 
     fn routing_probes(&self, query: &[f32]) -> [u16; ROUTING_PROBES] {
@@ -492,7 +545,8 @@ impl MappedGraph {
         &self.neighbors(mapping)[start..end]
     }
 
-    fn search_into(
+    #[allow(clippy::too_many_arguments)]
+    fn search_into<F>(
         &self,
         index: &MappedVectorIndex,
         query: &[f32],
@@ -500,14 +554,26 @@ impl MappedGraph {
         expansion: usize,
         scratch: &mut MappedScratch,
         output: &mut Vec<Candidate>,
-    ) {
+        accepts: &F,
+    ) where
+        F: Fn(u64) -> bool,
+    {
         let Some(mut entry) = self.entry else {
             return;
         };
         for level in (1..=self.max_level).rev() {
             entry = self.greedy(index, query, inverse_norm, entry, level);
         }
-        self.explore_layer(index, query, inverse_norm, entry, expansion, 0, scratch);
+        self.explore_layer(
+            index,
+            query,
+            inverse_norm,
+            entry,
+            expansion,
+            0,
+            scratch,
+            accepts,
+        );
         output.extend(scratch.results.iter().copied());
     }
 
@@ -542,7 +608,7 @@ impl MappedGraph {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn explore_layer(
+    fn explore_layer<F>(
         &self,
         index: &MappedVectorIndex,
         query: &[f32],
@@ -551,12 +617,17 @@ impl MappedGraph {
         expansion: usize,
         level: usize,
         scratch: &mut MappedScratch,
-    ) {
+        accepts: &F,
+    ) where
+        F: Fn(u64) -> bool,
+    {
         scratch.begin();
         let first = Candidate::new(index.distance_query(entry, query, inverse_norm), entry);
         scratch.mark(entry);
         scratch.candidates.push(Reverse(first));
-        scratch.results.push(first);
+        if accepts(index.key_slice()[entry]) {
+            scratch.results.push(first);
+        }
         while let Some(Reverse(current)) = scratch.candidates.pop() {
             if scratch.results.len() >= expansion
                 && scratch.results.peek().is_some_and(|worst| current > *worst)
@@ -579,9 +650,11 @@ impl MappedGraph {
                         .is_some_and(|worst| candidate < *worst)
                 {
                     scratch.candidates.push(Reverse(candidate));
-                    scratch.results.push(candidate);
-                    if scratch.results.len() > expansion {
-                        scratch.results.pop();
+                    if accepts(index.key_slice()[neighbor]) {
+                        scratch.results.push(candidate);
+                        if scratch.results.len() > expansion {
+                            scratch.results.pop();
+                        }
                     }
                 }
             }
@@ -661,6 +734,8 @@ impl Header {
         }
         let metric = match read_u64(bytes, 48)? {
             0 => DistanceMetric::Cosine,
+            1 => DistanceMetric::Dot,
+            2 => DistanceMetric::SquaredEuclidean,
             _ => return Err(SearchError::CorruptSnapshot("unknown distance metric")),
         };
         let config = IndexConfig {
@@ -701,7 +776,15 @@ impl Header {
         put_u64(&mut bytes, 24, to_u64(self.file_len)?);
         put_u64(&mut bytes, 32, to_u64(self.config.dimensions)?);
         put_u64(&mut bytes, 40, to_u64(self.count)?);
-        put_u64(&mut bytes, 48, 0);
+        put_u64(
+            &mut bytes,
+            48,
+            match self.config.metric {
+                DistanceMetric::Cosine => 0,
+                DistanceMetric::Dot => 1,
+                DistanceMetric::SquaredEuclidean => 2,
+            },
+        );
         put_u64(&mut bytes, 56, to_u64(self.config.connectivity)?);
         put_u64(&mut bytes, 64, to_u64(self.config.expansion_build)?);
         put_u64(&mut bytes, 72, to_u64(self.config.expansion_query)?);
@@ -735,7 +818,7 @@ fn write_snapshot(index: &VectorIndex, target: &Path) -> Result<(), SearchError>
             writer.pad_to(header.keys_offset)?;
             writer.write_u64s(index.vectors().keys())?;
             writer.pad_to(header.vectors_offset)?;
-            writer.write_f32s(index.vectors().normalized())?;
+            writer.write_f32s(index.vectors().values())?;
             writer.pad_to(header.routing_codes_offset)?;
             let routing_codes = index
                 .routing()

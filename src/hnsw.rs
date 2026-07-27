@@ -7,6 +7,18 @@ use std::sync::{Arc, Mutex};
 
 const MAX_LEVEL: usize = 32;
 
+/// Completeness policy for filtered approximate search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilterSearchPolicy {
+    /// Apply the predicate while traversing HNSW and return the candidates
+    /// reached without a full vector scan.
+    Traversal,
+    /// Use traversal filtering first, then use the exact oracle only when the
+    /// graph cannot supply the requested number of accepted results.
+    #[default]
+    ExactFallback,
+}
+
 /// Immutable deterministic HNSW candidate index.
 #[derive(Debug)]
 pub struct VectorIndex {
@@ -29,7 +41,11 @@ impl VectorIndex {
     /// failures.
     pub fn build(config: IndexConfig, vectors: &[(u64, &[f32])]) -> Result<Self, SearchError> {
         config.validate()?;
-        let vectors = Arc::new(VectorStore::build(config.dimensions, vectors)?);
+        let vectors = Arc::new(VectorStore::build(
+            config.dimensions,
+            config.metric,
+            vectors,
+        )?);
         let graphs = build_graphs(&vectors, &config)?;
         let routing = RoutingIndex::build(&vectors)?;
         Ok(Self {
@@ -177,19 +193,36 @@ impl VectorIndex {
     where
         F: Fn(u64) -> bool,
     {
+        self.search_filtered_with_policy(query, count, filter, FilterSearchPolicy::ExactFallback)
+    }
+
+    /// Searches with the predicate applied during graph traversal.
+    ///
+    /// `Traversal` avoids a full scan and may return fewer than `count` hits.
+    /// `ExactFallback` preserves completeness when the graph cannot find
+    /// enough accepted candidates.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for an invalid query or scratch allocation.
+    pub fn search_filtered_with_policy<F>(
+        &self,
+        query: &[f32],
+        count: usize,
+        filter: F,
+        policy: FilterSearchPolicy,
+    ) -> Result<Vec<SearchHit>, SearchError>
+    where
+        F: Fn(u64) -> bool,
+    {
         let requested = count.min(self.len());
         if requested == 0 {
-            self.vectors.query_inverse_norm(query)?;
+            self.vectors.query_squared_norm(query)?;
             return Ok(Vec::new());
         }
-        let candidate_count = requested
-            .saturating_mul(8)
-            .max(self.config.expansion_query.saturating_mul(2))
-            .min(self.len());
-        let mut hits = self.search(query, candidate_count)?;
-        hits.retain(|hit| filter(hit.key));
-        hits.truncate(requested);
-        if hits.len() == requested {
+        let mut scratch = SearchScratch::new(self.len())?;
+        let hits = self.search_with_scratch_where(query, requested, &mut scratch, &filter)?;
+        if hits.len() == requested || policy == FilterSearchPolicy::Traversal {
             return Ok(hits);
         }
         self.vectors.exact_filtered(query, requested, filter)
@@ -264,7 +297,20 @@ impl VectorIndex {
         count: usize,
         scratch: &mut SearchScratch,
     ) -> Result<Vec<SearchHit>, SearchError> {
-        let inverse_norm = self.vectors.query_inverse_norm(query)?;
+        self.search_with_scratch_where(query, count, scratch, &|_| true)
+    }
+
+    fn search_with_scratch_where<F>(
+        &self,
+        query: &[f32],
+        count: usize,
+        scratch: &mut SearchScratch,
+        accepts: &F,
+    ) -> Result<Vec<SearchHit>, SearchError>
+    where
+        F: Fn(u64) -> bool,
+    {
+        let query_norm = self.vectors.query_squared_norm(query)?;
         let limit = count.min(self.len());
         if limit == 0 {
             return Ok(Vec::new());
@@ -279,10 +325,11 @@ impl VectorIndex {
             graph.search_into(
                 &self.vectors,
                 query,
-                inverse_norm,
+                query_norm,
                 expansion,
                 scratch,
                 &mut merged,
+                accepts,
             );
         }
         let mut routing_nodes = std::mem::take(&mut scratch.routing_nodes);
@@ -292,12 +339,16 @@ impl VectorIndex {
         merged
             .try_reserve(routing_nodes.len())
             .map_err(|_| SearchError::AllocationFailed)?;
-        merged.extend(routing_nodes.iter().copied().map(from_node).map(|index| {
-            Candidate::new(
-                self.vectors.distance_query(index, query, inverse_norm),
-                index,
-            )
-        }));
+        merged.extend(
+            routing_nodes
+                .iter()
+                .copied()
+                .map(from_node)
+                .filter(|index| accepts(self.vectors.key(*index)))
+                .map(|index| {
+                    Candidate::new(self.vectors.distance_query(index, query, query_norm), index)
+                }),
+        );
         routing_nodes.clear();
         scratch.routing_nodes = routing_nodes;
         merged.sort_unstable();
@@ -687,7 +738,8 @@ impl Graph {
         }
     }
 
-    fn search_into(
+    #[allow(clippy::too_many_arguments)]
+    fn search_into<F>(
         &self,
         vectors: &VectorStore,
         query: &[f32],
@@ -695,16 +747,24 @@ impl Graph {
         expansion: usize,
         scratch: &mut SearchScratch,
         output: &mut Vec<Candidate>,
-    ) {
+        accepts: &F,
+    ) where
+        F: Fn(u64) -> bool,
+    {
         let Some(mut entry) = self.entry else {
             return;
         };
         for level in (1..=self.max_level).rev() {
             entry = self.greedy_query(vectors, query, inverse_norm, entry, level);
         }
-        self.explore_layer(entry, expansion, 0, scratch, |candidate| {
-            vectors.distance_query(candidate, query, inverse_norm)
-        });
+        self.explore_layer(
+            entry,
+            expansion,
+            0,
+            scratch,
+            |candidate| vectors.distance_query(candidate, query, inverse_norm),
+            |candidate| accepts(vectors.key(candidate)),
+        );
         output.extend(scratch.results.iter().copied());
     }
 
@@ -720,27 +780,31 @@ impl Graph {
     where
         F: FnMut(usize) -> f32,
     {
-        self.explore_layer(entry, expansion, level, scratch, &mut distance);
+        self.explore_layer(entry, expansion, level, scratch, &mut distance, |_| true);
         let mut results = scratch.results.clone().into_vec();
         results.sort_unstable();
         results
     }
 
-    fn explore_layer<F>(
+    fn explore_layer<F, A>(
         &self,
         entry: usize,
         expansion: usize,
         level: usize,
         scratch: &mut SearchScratch,
         mut distance: F,
+        accepts: A,
     ) where
         F: FnMut(usize) -> f32,
+        A: Fn(usize) -> bool,
     {
         scratch.begin();
         let first = Candidate::new(distance(entry), entry);
         scratch.mark(entry);
         scratch.candidates.push(Reverse(first));
-        scratch.results.push(first);
+        if accepts(entry) {
+            scratch.results.push(first);
+        }
 
         while let Some(Reverse(current)) = scratch.candidates.pop() {
             if scratch.results.len() >= expansion
@@ -761,9 +825,11 @@ impl Graph {
                         .is_some_and(|worst| candidate < *worst)
                 {
                     scratch.candidates.push(Reverse(candidate));
-                    scratch.results.push(candidate);
-                    if scratch.results.len() > expansion {
-                        scratch.results.pop();
+                    if accepts(neighbor) {
+                        scratch.results.push(candidate);
+                        if scratch.results.len() > expansion {
+                            scratch.results.pop();
+                        }
                     }
                 }
             }

@@ -18,7 +18,11 @@ impl ExactIndex {
     /// Returns a typed configuration, vector, capacity, or allocation error.
     pub fn build(config: IndexConfig, vectors: &[(u64, &[f32])]) -> Result<Self, SearchError> {
         config.validate()?;
-        let vectors = Arc::new(VectorStore::build(config.dimensions, vectors)?);
+        let vectors = Arc::new(VectorStore::build(
+            config.dimensions,
+            config.metric,
+            vectors,
+        )?);
         Ok(Self { config, vectors })
     }
 
