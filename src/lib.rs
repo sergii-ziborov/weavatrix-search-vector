@@ -13,14 +13,17 @@ mod metadata;
 #[allow(unsafe_code)]
 mod mmap;
 mod multi;
+mod multi_io;
 mod mutable;
 mod parallel;
 mod quantized;
+mod quantized_io;
 #[allow(unsafe_code)]
 mod simd;
 mod storage;
 mod vector;
 
+pub use bundle::IndexBundle;
 pub use config::{DistanceMetric, IndexConfig};
 pub use distributed::{DistributedConfig, DistributedIndex, SearchShard};
 pub use embedding::{EmbeddingIndex, EmbeddingProvider};

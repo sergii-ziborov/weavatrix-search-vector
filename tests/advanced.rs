@@ -1,10 +1,10 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use weavatrix_search_vector::{
-    DistributedConfig, DistributedIndex, EmbeddingIndex, EmbeddingProvider, IndexConfig, KnnGraph,
-    Metadata, MetadataFilter, MetadataValue, MultiVectorIndex, MultiVectorKey, MultiVectorRef,
-    MutableVectorIndex, MutationOutcome, QuantizationKind, QuantizedIndex, ScalarQuantizedIndex,
-    SearchShard, VectorIndex, VectorRecord,
+    DistributedConfig, DistributedIndex, EmbeddingIndex, EmbeddingProvider, IndexBundle,
+    IndexConfig, KnnGraph, Metadata, MetadataFilter, MetadataValue, MultiVectorIndex,
+    MultiVectorKey, MultiVectorRef, MutableVectorIndex, MutationOutcome, QuantizationKind,
+    QuantizedIndex, ScalarQuantizedIndex, SearchShard, VectorIndex, VectorRecord,
 };
 
 fn config(dimensions: usize) -> IndexConfig {
@@ -207,14 +207,23 @@ fn mutable_bundle_roundtrip_preserves_metadata_tombstones_and_both_deltas() {
         .insert(40, &[0.8, 0.2], metadata("staged", 4))
         .expect("staged record should insert");
     assert!(index.delete(20));
-    index.save(&path).expect("complete bundle should save");
+    let active = [(10, [1.0, 0.0]), (30, [0.9, 0.1]), (40, [0.8, 0.2])];
+    let active = active
+        .iter()
+        .map(|(key, vector)| (*key, vector.as_slice()))
+        .collect::<Vec<_>>();
+    let quantized = QuantizedIndex::build(config(2), QuantizationKind::Float16, &active)
+        .expect("bundle quantized index should build");
+    let bundle = IndexBundle::new(index, Some(quantized)).expect("complete bundle should validate");
+    bundle.save(&path).expect("complete bundle should save");
 
-    let loaded = MutableVectorIndex::load(&path).expect("complete bundle should load");
-    assert_eq!(loaded.len(), 3);
-    assert_eq!(loaded.sealed_len(), 1);
-    assert_eq!(loaded.staged_len(), 1);
+    let loaded = IndexBundle::load(&path).expect("complete bundle should load");
+    let mutable = loaded.mutable();
+    assert_eq!(mutable.len(), 3);
+    assert_eq!(mutable.sealed_len(), 1);
+    assert_eq!(mutable.staged_len(), 1);
     assert_eq!(
-        loaded
+        mutable
             .search(&[1.0, 0.0], 4)
             .expect("loaded bundle should search")
             .iter()
@@ -223,12 +232,23 @@ fn mutable_bundle_roundtrip_preserves_metadata_tombstones_and_both_deltas() {
         vec![10, 30, 40]
     );
     assert_eq!(
-        loaded
+        mutable
             .metadata(40)
             .and_then(|value| value.get("group").cloned()),
         Some(MetadataValue::Text("staged".to_owned()))
     );
-    assert!(loaded.metadata(20).is_none());
+    assert!(mutable.metadata(20).is_none());
+    assert_eq!(
+        loaded
+            .quantized()
+            .expect("quantized state should load")
+            .search(&[1.0, 0.0], 3)
+            .expect("loaded quantized state should search")
+            .iter()
+            .map(|hit| hit.key)
+            .collect::<Vec<_>>(),
+        vec![10, 30, 40]
+    );
     std::fs::remove_file(path).expect("bundle should be removable");
 }
 
@@ -302,6 +322,19 @@ fn compact_quantization_formats_search_and_rerank_without_runtime_dependencies()
                 .search_exact(&[1.0, 0.0, 0.0], 2)
                 .expect("oracle query should succeed")
         );
+        let bytes = compact
+            .to_bytes()
+            .expect("compact buffer serialization should succeed");
+        let restored = QuantizedIndex::from_bytes(&bytes).expect("compact buffer should roundtrip");
+        assert_eq!(restored.kind(), kind);
+        assert_eq!(
+            restored
+                .search(&[1.0, 0.0, 0.0], 2)
+                .expect("restored compact query should succeed"),
+            compact
+                .search(&[1.0, 0.0, 0.0], 2)
+                .expect("original compact query should succeed")
+        );
     }
 
     let mut l2_config = config(3);
@@ -349,6 +382,17 @@ fn multi_vector_index_preserves_vector_ids_and_can_collapse_by_key() {
             .map(|hit| hit.key)
             .collect::<Vec<_>>(),
         vec![10, 20]
+    );
+    let bytes = index
+        .to_bytes()
+        .expect("multi-vector buffer serialization should succeed");
+    let restored =
+        MultiVectorIndex::from_bytes(&bytes).expect("multi-vector buffer should roundtrip");
+    assert_eq!(
+        restored
+            .search(&first, 3)
+            .expect("restored multi-vector query should succeed"),
+        hits
     );
     assert_eq!(
         index

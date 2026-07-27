@@ -27,8 +27,8 @@ pub struct MultiSearchHit {
 /// Deterministic vector index allowing multiple vectors per caller key.
 #[derive(Debug)]
 pub struct MultiVectorIndex {
-    index: VectorIndex,
-    identities: Vec<MultiVectorKey>,
+    pub(crate) index: VectorIndex,
+    pub(crate) identities: Vec<MultiVectorKey>,
 }
 
 impl MultiVectorIndex {

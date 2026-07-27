@@ -1,5 +1,6 @@
 use crate::metadata::{Metadata, MetadataIndex, MetadataValue};
 use crate::mutable::{MutableSnapshot, MutableVectorIndex};
+use crate::quantized::QuantizedIndex;
 use crate::vector::squared_norm;
 use crate::{DistanceMetric, SearchError, VectorIndex};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,18 +11,113 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"WVSBND03";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER_LEN: usize = 80;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+/// Atomic persistence unit for mutable f32 state and an optional compact
+/// representation.
+#[derive(Debug)]
+pub struct IndexBundle {
+    mutable: MutableVectorIndex,
+    quantized: Option<QuantizedIndex>,
+}
+
+impl IndexBundle {
+    /// Creates a validated bundle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the compact representation does not describe the
+    /// same active key set and configuration as the mutable index.
+    pub fn new(
+        mutable: MutableVectorIndex,
+        quantized: Option<QuantizedIndex>,
+    ) -> Result<Self, SearchError> {
+        validate_quantized(&mutable.snapshot(), quantized.as_ref())?;
+        Ok(Self { mutable, quantized })
+    }
+
+    /// Returns the mutable f32 index and its delta/metadata state.
+    #[must_use]
+    pub const fn mutable(&self) -> &MutableVectorIndex {
+        &self.mutable
+    }
+
+    /// Returns mutable access to the f32 index.
+    ///
+    /// Callers replacing active vectors must also replace or remove the
+    /// compact representation before saving.
+    #[must_use]
+    pub const fn mutable_mut(&mut self) -> &mut MutableVectorIndex {
+        &mut self.mutable
+    }
+
+    /// Returns the optional compact representation.
+    #[must_use]
+    pub const fn quantized(&self) -> Option<&QuantizedIndex> {
+        self.quantized.as_ref()
+    }
+
+    /// Replaces the compact representation after validating bundle identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when config or active keys differ.
+    pub fn set_quantized(&mut self, quantized: Option<QuantizedIndex>) -> Result<(), SearchError> {
+        validate_quantized(&self.mutable.snapshot(), quantized.as_ref())?;
+        self.quantized = quantized;
+        Ok(())
+    }
+
+    /// Consumes the bundle.
+    #[must_use]
+    pub fn into_parts(self) -> (MutableVectorIndex, Option<QuantizedIndex>) {
+        (self.mutable, self.quantized)
+    }
+
+    /// Atomically saves vectors, graphs, mutation delta, metadata, and compact
+    /// representation under one checksum.
+    ///
+    /// # Errors
+    ///
+    /// Returns a consistency, serialization, or filesystem error.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), SearchError> {
+        save_complete(&self.mutable, self.quantized.as_ref(), path.as_ref())
+    }
+
+    /// Loads and validates a complete bundle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a filesystem, integrity, format, or consistency error.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, SearchError> {
+        let (mutable, quantized) = load_complete(path.as_ref())?;
+        Self::new(mutable, quantized)
+    }
+}
+
 pub(crate) fn save_mutable(index: &MutableVectorIndex, target: &Path) -> Result<(), SearchError> {
+    save_complete(index, None, target)
+}
+
+fn save_complete(
+    index: &MutableVectorIndex,
+    quantized: Option<&QuantizedIndex>,
+    target: &Path,
+) -> Result<(), SearchError> {
     let snapshot = index.snapshot();
+    validate_quantized(&snapshot, quantized)?;
     let base = snapshot_bytes(&snapshot.base, "base")?;
     let sealed = snapshot
         .sealed
         .as_deref()
         .map(|index| snapshot_bytes(index, "sealed"))
+        .transpose()?
+        .unwrap_or_default();
+    let quantized = quantized
+        .map(crate::quantized_io::encode)
         .transpose()?
         .unwrap_or_default();
     let mut encoder = Encoder::with_header()?;
@@ -42,6 +138,7 @@ pub(crate) fn save_mutable(index: &MutableVectorIndex, target: &Path) -> Result<
             encode_value(&mut encoder, value)?;
         }
     }
+    encoder.bytes(&quantized)?;
     let file_len = encoder.data.len();
     let checksum = checksum(&encoder.data[HEADER_LEN..]);
     put_u32(&mut encoder.data, 8, VERSION);
@@ -57,20 +154,29 @@ pub(crate) fn save_mutable(index: &MutableVectorIndex, target: &Path) -> Result<
     put_u64(&mut encoder.data, 48, to_u64(snapshot.pending.len())?);
     put_u64(&mut encoder.data, 56, to_u64(snapshot.deleted.len())?);
     put_u64(&mut encoder.data, 64, to_u64(snapshot.metadata.len())?);
+    put_u64(&mut encoder.data, 72, to_u64(quantized.len())?);
     atomic_write(target, &encoder.data)
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn load_mutable(path: &Path) -> Result<MutableVectorIndex, SearchError> {
+    load_complete(path).map(|(mutable, _)| mutable)
+}
+
+#[allow(clippy::too_many_lines)]
+fn load_complete(path: &Path) -> Result<(MutableVectorIndex, Option<QuantizedIndex>), SearchError> {
     let bytes = std::fs::read(path).map_err(|error| SearchError::storage("read bundle", &error))?;
     if bytes.get(..8) != Some(MAGIC.as_slice()) {
-        return Ok(MutableVectorIndex::from_index(VectorIndex::load(path)?));
+        return Ok((
+            MutableVectorIndex::from_index(VectorIndex::load(path)?),
+            None,
+        ));
     }
     if bytes.len() < HEADER_LEN {
         return Err(SearchError::CorruptSnapshot("bundle header is truncated"));
     }
     let version = read_u32(&bytes, 8)?;
-    if version != VERSION {
+    if version != 1 && version != VERSION {
         return Err(SearchError::UnsupportedSnapshotVersion(version));
     }
     if read_u32(&bytes, 12)? as usize != HEADER_LEN {
@@ -93,6 +199,11 @@ pub(crate) fn load_mutable(path: &Path) -> Result<MutableVectorIndex, SearchErro
     let pending_count = to_usize(read_u64(&bytes, 48)?)?;
     let deleted_count = to_usize(read_u64(&bytes, 56)?)?;
     let metadata_count = to_usize(read_u64(&bytes, 64)?)?;
+    let quantized_len = if version >= 2 {
+        to_usize(read_u64(&bytes, 72)?)?
+    } else {
+        0
+    };
     let mut decoder = Decoder::new(&bytes, HEADER_LEN);
     let base = Arc::new(load_snapshot_bytes(decoder.take(base_len)?, "base")?);
     let sealed = if sealed_len == 0 {
@@ -154,19 +265,54 @@ pub(crate) fn load_mutable(path: &Path) -> Result<MutableVectorIndex, SearchErro
             ));
         }
     }
+    let quantized = if quantized_len == 0 {
+        None
+    } else {
+        Some(crate::quantized_io::decode(decoder.take(quantized_len)?)?)
+    };
     if !decoder.is_finished() {
         return Err(SearchError::CorruptSnapshot(
             "bundle contains trailing payload bytes",
         ));
     }
-    Ok(MutableVectorIndex::from_snapshot(MutableSnapshot {
+    let mutable = MutableVectorIndex::from_snapshot(MutableSnapshot {
         config: base.config().clone(),
         base,
         sealed,
         pending,
         deleted,
         metadata,
-    }))
+    });
+    validate_quantized(&mutable.snapshot(), quantized.as_ref())?;
+    Ok((mutable, quantized))
+}
+
+fn validate_quantized(
+    snapshot: &MutableSnapshot,
+    quantized: Option<&QuantizedIndex>,
+) -> Result<(), SearchError> {
+    let Some(quantized) = quantized else {
+        return Ok(());
+    };
+    if quantized.config() != &snapshot.config {
+        return Err(SearchError::InvalidConfig(
+            "bundle quantized config differs from mutable config",
+        ));
+    }
+    let mut active = snapshot.base.keys().collect::<BTreeSet<_>>();
+    if let Some(sealed) = &snapshot.sealed {
+        active.extend(sealed.keys());
+    }
+    active.extend(snapshot.pending.keys().copied());
+    for key in &snapshot.deleted {
+        active.remove(key);
+    }
+    if !active.iter().copied().eq(quantized.keys.iter().copied()) {
+        return Err(SearchError::InvalidConfig(
+            "bundle quantized keys differ from active mutable keys",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_prepared(
@@ -245,7 +391,7 @@ fn load_snapshot_bytes(bytes: &[u8], label: &str) -> Result<VectorIndex, SearchE
     VectorIndex::from_bytes(bytes)
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), SearchError> {
+pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), SearchError> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let name = target
         .file_name()

@@ -5,6 +5,8 @@ pub(crate) enum DistanceKernel {
     Sse2,
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Avx2,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx2Fma,
     #[cfg(target_arch = "aarch64")]
     Neon,
 }
@@ -13,6 +15,9 @@ impl DistanceKernel {
     pub(crate) fn detect() -> Self {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                return Self::Avx2Fma;
+            }
             if std::is_x86_feature_detected!("avx2") {
                 return Self::Avx2;
             }
@@ -44,6 +49,12 @@ impl DistanceKernel {
                 // SAFETY: this variant is selected only after runtime AVX2 detection.
                 unsafe { dot_avx2(left, right) }
             }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Self::Avx2Fma => {
+                // SAFETY: this variant is selected only after runtime AVX2
+                // and FMA detection.
+                unsafe { dot_avx2_fma(left, right) }
+            }
             #[cfg(target_arch = "aarch64")]
             Self::Neon => {
                 // SAFETY: this variant is selected only after runtime NEON detection.
@@ -51,6 +62,47 @@ impl DistanceKernel {
             }
         }
     }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2_fma(left: &[f32], right: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+
+    let mut sum_a = _mm256_setzero_ps();
+    let mut sum_b = _mm256_setzero_ps();
+    let mut index = 0;
+    while index + 16 <= left.len() {
+        // SAFETY: both slices contain at least 16 elements from `index`.
+        let (left_a, right_a, left_b, right_b) = unsafe {
+            (
+                _mm256_loadu_ps(left.as_ptr().add(index)),
+                _mm256_loadu_ps(right.as_ptr().add(index)),
+                _mm256_loadu_ps(left.as_ptr().add(index + 8)),
+                _mm256_loadu_ps(right.as_ptr().add(index + 8)),
+            )
+        };
+        sum_a = _mm256_fmadd_ps(left_a, right_a, sum_a);
+        sum_b = _mm256_fmadd_ps(left_b, right_b, sum_b);
+        index += 16;
+    }
+    let sum = _mm256_add_ps(sum_a, sum_b);
+    let mut lanes = [0.0_f32; 8];
+    // SAFETY: `lanes` has space for one 256-bit vector.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), sum) };
+    let mut dot = lanes.into_iter().sum::<f32>();
+    while index < left.len() {
+        dot = left[index].mul_add(right[index], dot);
+        index += 1;
+    }
+    dot
 }
 
 #[inline]

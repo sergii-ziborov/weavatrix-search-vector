@@ -288,7 +288,7 @@ pub enum QuantizationKind {
 }
 
 #[derive(Debug)]
-enum QuantizedStorage {
+pub(crate) enum QuantizedStorage {
     BFloat16(Vec<u16>),
     Float16(Vec<u16>),
     Float8E4M3(Vec<u8>),
@@ -303,12 +303,12 @@ enum QuantizedStorage {
 /// [`Self::search_rerank`].
 #[derive(Debug)]
 pub struct QuantizedIndex {
-    config: IndexConfig,
-    kind: QuantizationKind,
-    keys: Vec<u64>,
-    storage: QuantizedStorage,
-    squared_norms: Vec<f32>,
-    words_per_vector: usize,
+    pub(crate) config: IndexConfig,
+    pub(crate) kind: QuantizationKind,
+    pub(crate) keys: Vec<u64>,
+    pub(crate) storage: QuantizedStorage,
+    pub(crate) squared_norms: Vec<f32>,
+    pub(crate) words_per_vector: usize,
 }
 
 impl QuantizedIndex {
@@ -633,7 +633,7 @@ impl QuantizedStorage {
             .sum())
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::BFloat16(values) | Self::Float16(values) => values.len(),
             Self::Float8E4M3(values) => values.len(),
