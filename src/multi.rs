@@ -1,4 +1,7 @@
-use crate::{IndexConfig, SearchError, VectorIndex};
+use crate::config::IndexConfig;
+use crate::error::SearchError;
+use crate::hit::SearchHit;
+use crate::hnsw::VectorIndex;
 use std::collections::BTreeSet;
 
 /// Stable caller identity for one vector among several attached to a key.
@@ -198,7 +201,7 @@ impl MultiVectorIndex {
             .collect()
     }
 
-    fn map_hits(&self, hits: Vec<crate::SearchHit>) -> Result<Vec<MultiSearchHit>, SearchError> {
+    fn map_hits(&self, hits: Vec<SearchHit>) -> Result<Vec<MultiSearchHit>, SearchError> {
         let mut mapped = Vec::new();
         mapped
             .try_reserve_exact(hits.len())

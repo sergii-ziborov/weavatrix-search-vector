@@ -1,4 +1,7 @@
-use crate::{IndexConfig, SearchError, SearchHit, VectorIndex};
+use crate::config::IndexConfig;
+use crate::error::SearchError;
+use crate::hit::SearchHit;
+use crate::hnsw::VectorIndex;
 use std::fmt;
 
 /// Pluggable text-to-vector provider.

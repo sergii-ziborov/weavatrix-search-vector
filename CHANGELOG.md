@@ -4,6 +4,17 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-07-30
+
+- Reorganized the implementation into explicit domain, vector-kernel, index,
+  persistence-adapter, application-service, and public-facade modules without
+  changing the public API or snapshot formats.
+- Added a strict Weavatrix architecture contract: zero runtime cycles, at most
+  300 lines per source/test/benchmark file, and at most 100 lines per function,
+  with no exceptions.
+- Split integration and competitor benchmark coverage by behavior while
+  retaining the same deterministic correctness and quality gates.
+
 ## [0.3.0] - 2026-07-27
 
 - Added cosine, dot-product, and squared-Euclidean exact and approximate

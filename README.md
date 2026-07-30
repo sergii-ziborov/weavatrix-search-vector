@@ -64,6 +64,26 @@ embedding models, provenance, mutual/union policies, text search, or repository
 discovery. Semantic consumers remain responsible for exact rescoring and
 relationship policy.
 
+## Architecture
+
+The crate is a layered modular engine, not a monolith:
+
+- `domain` owns configuration, typed errors, hits, and metadata values;
+- `kernel` owns vector storage, distance math, SIMD dispatch, routing probes,
+  and bounded standard-library workers;
+- `index` owns exact, HNSW, compact, and multi-vector candidate indexes;
+- `persistence` owns validated snapshot codecs, memory mapping, and atomic file
+  replacement;
+- `services` composes mutable deltas, complete bundles, embedding adapters, KNN
+  graphs, metadata-filtered search, and distributed shard coordination;
+- `lib.rs` is a thin public facade that re-exports the stable API.
+
+The checked-in strict Weavatrix contract enforces inward-only dependencies,
+zero runtime cycles, source/test/benchmark files no longer than 300 lines, and
+functions no longer than 100 lines. It contains no exceptions or ratchet
+baseline. The layout keeps candidate retrieval reusable: Weavatrix semantic
+policy and provenance remain outside this crate.
+
 ## Example
 
 ```rust

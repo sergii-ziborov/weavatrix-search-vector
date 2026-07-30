@@ -1,5 +1,7 @@
+use crate::error::SearchError;
+use crate::hit::SearchHit;
+use crate::hnsw::VectorIndex;
 use crate::parallel;
-use crate::{SearchError, SearchHit, VectorIndex};
 
 /// Directed nearest-neighbor candidate edge.
 #[derive(Debug, Clone, Copy, PartialEq)]

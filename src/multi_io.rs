@@ -1,4 +1,6 @@
-use crate::{MultiVectorIndex, MultiVectorKey, SearchError, VectorIndex};
+use crate::error::SearchError;
+use crate::hnsw::VectorIndex;
+use crate::multi::{MultiVectorIndex, MultiVectorKey};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -157,7 +159,7 @@ impl MultiVectorIndex {
     ///
     /// Returns a serialization or filesystem error.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), SearchError> {
-        crate::bundle::atomic_write(path.as_ref(), &self.to_bytes()?)
+        crate::atomic_file::atomic_write(path.as_ref(), &self.to_bytes()?)
     }
 
     /// Loads a complete multi-vector snapshot.

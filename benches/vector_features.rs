@@ -70,25 +70,8 @@ fn main() {
     }
     let quantized_query_elapsed = quantized_query_started.elapsed();
 
-    let mutable_base = VectorIndex::load(&path).expect("owned snapshot load");
-    let mutable = MutableVectorIndex::from_index(mutable_base);
-    let delta_started = Instant::now();
-    for offset in 0..delta_count {
-        let key = u64::try_from(count.saturating_add(offset)).expect("benchmark key fits u64");
-        let vector = &owned[offset % owned.len()];
-        mutable
-            .upsert(key, vector, Metadata::new())
-            .expect("delta upsert");
-    }
-    let delta_elapsed = delta_started.elapsed();
-    black_box(
-        mutable
-            .search(queries[0], top_k)
-            .expect("mutable overlay query"),
-    );
-    let compact_started = Instant::now();
-    mutable.compact().expect("mutable compaction");
-    let compact_elapsed = compact_started.elapsed();
+    let (delta_elapsed, compact_elapsed) =
+        measure_mutations(&path, &owned, queries[0], count, delta_count, top_k);
 
     println!(
         "vectors={count} dimensions={dimensions} queries={query_count} top_k={top_k} \
@@ -120,6 +103,31 @@ fn main() {
         millis(compact_elapsed)
     );
     std::fs::remove_file(path).expect("benchmark snapshot cleanup");
+}
+
+fn measure_mutations(
+    path: &std::path::Path,
+    owned: &[Vec<f32>],
+    query: &[f32],
+    count: usize,
+    delta_count: usize,
+    top_k: usize,
+) -> (Duration, Duration) {
+    let mutable_base = VectorIndex::load(path).expect("owned snapshot load");
+    let mutable = MutableVectorIndex::from_index(mutable_base);
+    let delta_started = Instant::now();
+    for offset in 0..delta_count {
+        let key = u64::try_from(count.saturating_add(offset)).expect("benchmark key fits u64");
+        let vector = &owned[offset % owned.len()];
+        mutable
+            .upsert(key, vector, Metadata::new())
+            .expect("delta upsert");
+    }
+    let delta_elapsed = delta_started.elapsed();
+    black_box(mutable.search(query, top_k).expect("mutable overlay query"));
+    let compact_started = Instant::now();
+    mutable.compact().expect("mutable compaction");
+    (delta_elapsed, compact_started.elapsed())
 }
 
 fn corpus(count: usize, dimensions: usize) -> Vec<Vec<f32>> {

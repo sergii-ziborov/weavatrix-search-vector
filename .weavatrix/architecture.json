@@ -1,0 +1,104 @@
+{
+  "architectureContractV": 1,
+  "name": "Weavatrix Search Vector modular candidate engine",
+  "style": "layered-modular",
+  "enforcement": "strict",
+  "components": [
+    {
+      "id": "domain",
+      "name": "Public value model",
+      "paths": ["src/config.rs", "src/error.rs", "src/hit.rs", "src/metadata.rs"]
+    },
+    {
+      "id": "kernel",
+      "name": "Vector math and bounded execution",
+      "paths": ["src/vector", "src/simd.rs", "src/parallel.rs"]
+    },
+    {
+      "id": "index",
+      "name": "Candidate index implementations",
+      "paths": ["src/hnsw", "src/exact.rs", "src/quantized", "src/multi.rs"]
+    },
+    {
+      "id": "persistence",
+      "name": "Snapshot adapters",
+      "paths": [
+        "src/atomic_file.rs",
+        "src/mmap.rs",
+        "src/storage",
+        "src/quantized_io",
+        "src/multi_io.rs"
+      ]
+    },
+    {
+      "id": "services",
+      "name": "Composable application services",
+      "paths": [
+        "src/mutable",
+        "src/bundle",
+        "src/embedding.rs",
+        "src/graph.rs",
+        "src/distributed.rs",
+        "src/metadata_search.rs"
+      ]
+    },
+    {
+      "id": "facade",
+      "name": "Public crate facade",
+      "paths": ["src/lib.rs"]
+    },
+    {
+      "id": "integration-tests",
+      "name": "Black-box integration tests",
+      "paths": ["tests"]
+    },
+    {
+      "id": "benchmarks",
+      "name": "Performance verification",
+      "paths": ["benches", "benchmarks/competitors"]
+    }
+  ],
+  "dependencyRules": [
+    {
+      "id": "domain-is-inward",
+      "action": "forbid",
+      "from": ["domain"],
+      "to": ["kernel", "index", "persistence", "services", "facade"],
+      "kinds": ["imports", "re_exports", "depends_on"]
+    },
+    {
+      "id": "kernel-does-not-own-indexes",
+      "action": "forbid",
+      "from": ["kernel"],
+      "to": ["index", "persistence", "services", "facade"],
+      "kinds": ["imports", "re_exports", "depends_on"]
+    },
+    {
+      "id": "indexes-do-not-own-adapters",
+      "action": "forbid",
+      "from": ["index"],
+      "to": ["persistence", "services", "facade"],
+      "kinds": ["imports", "re_exports", "depends_on"]
+    },
+    {
+      "id": "persistence-does-not-orchestrate",
+      "action": "forbid",
+      "from": ["persistence"],
+      "to": ["services", "facade"],
+      "kinds": ["imports", "re_exports", "depends_on"]
+    },
+    {
+      "id": "services-do-not-call-facade",
+      "action": "forbid",
+      "from": ["services"],
+      "to": ["facade"],
+      "kinds": ["imports", "re_exports", "depends_on"]
+    }
+  ],
+  "budgets": {
+    "runtimeCycles": 0,
+    "maxFileLoc": 300,
+    "maxFunctionLoc": 100
+  },
+  "exceptions": []
+}

@@ -1,7 +1,9 @@
-use crate::{
-    MappedVectorIndex, MutableVectorIndex, QuantizedIndex, ScalarQuantizedIndex, SearchError,
-    SearchHit, VectorIndex,
-};
+use crate::error::SearchError;
+use crate::hit::SearchHit;
+use crate::hnsw::VectorIndex;
+use crate::mutable::MutableVectorIndex;
+use crate::quantized::{QuantizedIndex, ScalarQuantizedIndex};
+use crate::storage::MappedVectorIndex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

@@ -1,4 +1,5 @@
-use crate::{SearchError, SearchHit};
+use crate::error::SearchError;
+use crate::hit::SearchHit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) fn search_batch<F>(

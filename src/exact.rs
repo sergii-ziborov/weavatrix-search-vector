@@ -1,6 +1,8 @@
+use crate::config::IndexConfig;
+use crate::error::SearchError;
+use crate::hit::SearchHit;
 use crate::parallel;
 use crate::vector::VectorStore;
-use crate::{IndexConfig, SearchError, SearchHit};
 use std::sync::Arc;
 
 /// Deterministic brute-force cosine oracle.

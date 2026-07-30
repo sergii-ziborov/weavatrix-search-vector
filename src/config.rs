@@ -1,4 +1,4 @@
-use crate::SearchError;
+use crate::error::SearchError;
 
 /// Distance function used by an index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

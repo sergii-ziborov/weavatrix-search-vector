@@ -1,4 +1,3 @@
-use crate::{MappedVectorIndex, SearchError, SearchHit, VectorIndex};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Deterministically ordered metadata value attached to a vector key.
@@ -183,36 +182,5 @@ impl MetadataIndex {
             .iter()
             .filter_map(|(key, metadata)| filter.matches(metadata).then_some(*key))
             .collect()
-    }
-
-    /// Searches an owned index and guarantees enough filtered hits through the
-    /// index's exact fallback.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed query or allocation error.
-    pub fn search(
-        &self,
-        index: &VectorIndex,
-        query: &[f32],
-        count: usize,
-        filter: &MetadataFilter,
-    ) -> Result<Vec<SearchHit>, SearchError> {
-        index.search_filtered(query, count, |key| self.matches(key, filter))
-    }
-
-    /// Searches a memory-mapped index with the same filter semantics.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed query or allocation error.
-    pub fn search_mapped(
-        &self,
-        index: &MappedVectorIndex,
-        query: &[f32],
-        count: usize,
-        filter: &MetadataFilter,
-    ) -> Result<Vec<SearchHit>, SearchError> {
-        index.search_filtered(query, count, |key| self.matches(key, filter))
     }
 }

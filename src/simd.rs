@@ -244,7 +244,7 @@ unsafe fn dot_neon(left: &[f32], right: &[f32]) -> f32 {
 mod tests {
     #![allow(clippy::cast_precision_loss)]
 
-    use super::DistanceKernel;
+    use crate::simd::DistanceKernel;
 
     #[test]
     fn detected_kernel_matches_scalar_dot_product() {
