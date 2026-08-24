@@ -3,6 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/weavatrix-search-vector.svg)](https://crates.io/crates/weavatrix-search-vector)
 [![Documentation](https://docs.rs/weavatrix-search-vector/badge.svg)](https://docs.rs/weavatrix-search-vector)
 [![CI](https://github.com/Weavatrix/weavatrix-search-vector/actions/workflows/ci.yml/badge.svg)](https://github.com/Weavatrix/weavatrix-search-vector/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/weavatrix-search-vector.svg)](https://www.npmjs.com/package/weavatrix-search-vector)
 [![License](https://img.shields.io/crates/l/weavatrix-search-vector.svg)](https://github.com/Weavatrix/weavatrix-search-vector/blob/main/LICENSE)
 
 The vector-candidate layer of the [Weavatrix ecosystem](https://weavatrix.com/ecosystem).
@@ -32,6 +33,46 @@ Or add the crate directly to `Cargo.toml`:
 [dependencies]
 weavatrix-search-vector = "0.3"
 ```
+
+## Node.js and Bun
+
+The `weavatrix-search-vector` npm package exposes the same Rust engine through
+Node-API. It is not a JavaScript port, downloads no model, and calls no
+embedding API — vectors come from the caller:
+
+```console
+npm install weavatrix-search-vector
+# or: bun add weavatrix-search-vector
+```
+
+```js
+const { VectorIndex, MutableVectorIndex } = require('weavatrix-search-vector')
+
+// Columnar input: one flat Float32Array of keys.length * dimensions scalars.
+const index = VectorIndex.build({ keys, vectors }, { dimensions: 384, metric: 'cosine' })
+const hits = index.search(query, 10)
+index.save('vectors.wvsv')
+
+const live = MutableVectorIndex.build(records, { dimensions: 384 })
+live.upsert(9001, embedding, { lang: 'rust', lines: 240 })
+const filtered = live.searchFiltered(query, 10, { equal: { field: 'lang', value: 'rust' } })
+```
+
+Vector keys are `u64` in Rust and safe-integer JavaScript numbers here; a key
+outside `0 … 9007199254740991` is rejected rather than truncated. The HNSW seed
+crosses the boundary as a decimal string.
+
+One self-contained package supports Node.js 18+ and Bun 1.4+ and carries native
+binaries for Windows, macOS, and glibc Linux on x64 and arm64 without an
+install script, a download, or public platform-package names.
+
+The [Node/Bun benchmark report](node/benchmark/RESULTS.md) compares against
+exact brute-force cosine search in JavaScript and reports measured recall
+rather than assuming it. On a clustered 20,000 × 64 corpus the default policy
+returned the exact answer at 67.11x on Node and 150.41x on Bun; on a
+uniform-random corpus — the adversarial case for any graph index — the same
+policy reached 0.636 recall and `{ expansion: 128, routingProbes: 8 }` reached
+0.978.
 
 ## Boundary
 

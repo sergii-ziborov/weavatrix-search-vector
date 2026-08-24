@@ -2,3 +2,6 @@
 /benchmarks/competitors/target
 *.profraw
 *.profdata
+/node/target/
+/node/node_modules/
+/node/*.node

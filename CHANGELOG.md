@@ -4,6 +4,20 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+- Publish one self-contained `weavatrix-search-vector` npm package for
+  Node.js 18+ and Bun 1.4+, carrying all six native bindings (Windows, macOS,
+  and glibc Linux on x64 and arm64) in a single tarball with no install
+  script, no download, and no public platform-package names.
+- Expose `VectorIndex` and `MutableVectorIndex` with TypeScript types: record
+  and columnar `Float32Array` input, exact and approximate search, per-query
+  recall policy, the parallel batch API, metadata filters, mutations, sealing
+  and compaction, atomic save and load, and snapshot header reads.
+- Validate vector keys as safe integers at the boundary instead of truncating
+  `u64`, and carry the HNSW seed as a decimal string.
+- Add the `Node and Bun native bindings` and `Publish npm package` workflows
+  and a recall-reporting benchmark against exact brute-force JavaScript search
+  on both a clustered and a uniform-random corpus.
+
 ## [0.3.1] - 2026-07-30
 
 - Reorganized the implementation into explicit domain, vector-kernel, index,
