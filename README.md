@@ -2,8 +2,10 @@
 
 [![Crates.io](https://img.shields.io/crates/v/weavatrix-search-vector.svg)](https://crates.io/crates/weavatrix-search-vector)
 [![Documentation](https://docs.rs/weavatrix-search-vector/badge.svg)](https://docs.rs/weavatrix-search-vector)
-[![CI](https://github.com/sergii-ziborov/weavatrix-search-vector/actions/workflows/ci.yml/badge.svg)](https://github.com/sergii-ziborov/weavatrix-search-vector/actions/workflows/ci.yml)
-[![License](https://img.shields.io/crates/l/weavatrix-search-vector.svg)](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/LICENSE)
+[![CI](https://github.com/Weavatrix/weavatrix-search-vector/actions/workflows/ci.yml/badge.svg)](https://github.com/Weavatrix/weavatrix-search-vector/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/weavatrix-search-vector.svg)](https://github.com/Weavatrix/weavatrix-search-vector/blob/main/LICENSE)
+
+The vector-candidate layer of the [Weavatrix ecosystem](https://weavatrix.com/ecosystem).
 
 `weavatrix-search-vector` is a first-party vector-candidate engine for
 Weavatrix and other Rust applications. It provides deterministic hybrid HNSW
@@ -226,7 +228,7 @@ Machine: Intel Core Ultra 7 255U, 12 cores / 14 logical processors, Windows 11
 Enterprise 10.0.26200, `rustc 1.97.1` GNU. The corpus is deterministic,
 synthetic, and clustered. The allocation figure is calculated from retained
 vector/link capacities; it is not process RSS. See
-[`docs/benchmark-2026-07-27.md`](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/docs/benchmark-2026-07-27.md)
+[`docs/benchmark-2026-07-27.md`](https://github.com/Weavatrix/weavatrix-search-vector/blob/main/docs/benchmark-2026-07-27.md)
 for commands,
 raw results, and limitations.
 
@@ -271,7 +273,7 @@ policy reaches 99.975% and is faster than the previously observed 1.434-second
 `USearch` query row at comparable quality.
 
 See
-[`docs/competitive-benchmark-0.3.0-2026-07-27.md`](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/docs/competitive-benchmark-0.3.0-2026-07-27.md)
+[`docs/competitive-benchmark-0.3.0-2026-07-27.md`](https://github.com/Weavatrix/weavatrix-search-vector/blob/main/docs/competitive-benchmark-0.3.0-2026-07-27.md)
 for commands, policies, failed quality candidates, limitations, and the
 functional matrix.
 
@@ -307,7 +309,7 @@ in 0.165 ms, and compacted them in 241.023 ms. The 16.850 MiB snapshot and
 should not be compared as equal-recall algorithms.
 
 See
-[`docs/benchmark-0.2.0-2026-07-27.md`](https://github.com/sergii-ziborov/weavatrix-search-vector/blob/main/docs/benchmark-0.2.0-2026-07-27.md)
+[`docs/benchmark-0.2.0-2026-07-27.md`](https://github.com/Weavatrix/weavatrix-search-vector/blob/main/docs/benchmark-0.2.0-2026-07-27.md)
 for raw runs, operation definitions, the full-recall core gate, and
 limitations.
 
