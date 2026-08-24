@@ -123,6 +123,7 @@ export declare class MutableVectorIndex {
   deleteBatch(keys: Float64Array | ArrayLike<number>): number
   rename(from: number, to: number): boolean
   setMetadata(key: number, metadata?: Metadata): this
+  /** `undefined` for an unknown key and for a key carrying no fields. */
   metadata(key: number): ReadMetadata | undefined
   search(query: VectorLike, count: number): SearchHit[]
   searchFiltered(query: VectorLike, count: number, filter: MetadataFilter): SearchHit[]
